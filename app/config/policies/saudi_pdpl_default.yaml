@@ -1,0 +1,100 @@
+{
+  "policy_id": "saudi_pdpl_default",
+  "policy_name": "Saudi PDPL",
+  "policy_version": "mvp-1.0",
+  "metadata": {
+    "review_status": "approved_default",
+    "scope": "MVP technical assessment rules for schema/sample profiling"
+  },
+  "data_categories": [
+    {
+      "name": "direct_identifier",
+      "keywords": ["firstname", "first_name", "lastname", "last_name", "contactname", "contact_name", "shipname", "ship_name"],
+      "regex_rules": [],
+      "default_risk": "high",
+      "recommended_actions": ["mask", "synthetic_replace"]
+    },
+    {
+      "name": "contact_data",
+      "keywords": ["phone", "mobile", "email", "fax", "homephone"],
+      "regex_rules": ["general_phone", "saudi_mobile", "email"],
+      "default_risk": "high",
+      "recommended_actions": ["mask", "synthetic_replace"]
+    },
+    {
+      "name": "address_location_data",
+      "keywords": ["address", "city", "region", "postal", "postcode", "country", "shipaddress"],
+      "regex_rules": ["postal_code"],
+      "default_risk": "high",
+      "recommended_actions": ["generalize", "mask"]
+    },
+    {
+      "name": "date_related_personal_data",
+      "keywords": ["birthdate", "birth_date", "dob", "hiredate"],
+      "regex_rules": ["date_like"],
+      "default_risk": "medium",
+      "recommended_actions": ["date_shift", "age_band"]
+    },
+    {
+      "name": "free_text_risk",
+      "keywords": ["notes", "description", "comments", "remarks"],
+      "regex_rules": [],
+      "default_risk": "high",
+      "recommended_actions": ["redact", "human_review"]
+    },
+    {
+      "name": "image_or_photo_data",
+      "keywords": ["photo", "image", "avatar", "picture"],
+      "regex_rules": [],
+      "default_risk": "high",
+      "recommended_actions": ["remove", "human_review"]
+    },
+    {
+      "name": "employee_identifier",
+      "keywords": ["employeeid", "employee_id"],
+      "regex_rules": [],
+      "default_risk": "medium",
+      "recommended_actions": ["mask"]
+    },
+    {
+      "name": "business_identifier",
+      "keywords": ["orderid", "productid", "categoryid", "supplierid", "customerid", "shipperid"],
+      "regex_rules": [],
+      "default_risk": "low",
+      "recommended_actions": ["preserve"],
+      "personal_data": false
+    }
+  ],
+  "detection_rules": [
+    {"name": "general_phone", "type": "regex", "pattern": "\\+?[0-9][0-9 .()/-]{6,}", "data_category": "contact_data", "confidence": 0.88},
+    {"name": "saudi_mobile", "type": "regex", "pattern": "(?:\\+966|0)?5[0-9]{8}", "data_category": "contact_data", "confidence": 0.92},
+    {"name": "email", "type": "regex", "pattern": "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", "data_category": "contact_data", "confidence": 0.95},
+    {"name": "postal_code", "type": "regex", "pattern": "^[0-9A-Za-z -]{4,12}$", "data_category": "address_location_data", "confidence": 0.60},
+    {"name": "date_like", "type": "regex", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}", "data_category": "date_related_personal_data", "confidence": 0.70}
+  ],
+  "principles": [
+    {"name": "data_minimization", "assessment_question": "Is this data necessary for the selected purpose?", "description": "Collect and retain only data needed for the stated purpose."},
+    {"name": "purpose_limitation", "assessment_question": "Is processing aligned with the selected purpose?", "description": "Use personal data only for a specified and legitimate purpose."},
+    {"name": "proper_storage", "assessment_question": "Is storage protected appropriately?", "description": "Apply controls suitable for personal-data sensitivity."},
+    {"name": "storage_limitation", "assessment_question": "Is retention limited?", "description": "Avoid retaining personal data longer than needed."},
+    {"name": "accountability", "assessment_question": "Is there evidence of ownership and review?", "description": "Keep traceable evidence, review steps, and remediation ownership."}
+  ],
+  "risk_rules": [
+    {"category": "direct_identifier", "purpose": "development_testing", "risk_level": "high", "score_impact": 22, "reason": "Direct identifiers are usually unnecessary in development/testing."},
+    {"category": "contact_data", "purpose": "development_testing", "risk_level": "high", "score_impact": 20, "reason": "Contact details should be masked or replaced in development/testing."},
+    {"category": "address_location_data", "purpose": "development_testing", "risk_level": "high", "score_impact": 18, "reason": "Address/location values are sensitive and rarely needed in raw form for development/testing."},
+    {"category": "free_text_risk", "purpose": "development_testing", "risk_level": "critical", "score_impact": 28, "reason": "Free-text fields can contain unexpected personal or sensitive data."},
+    {"category": "image_or_photo_data", "purpose": "development_testing", "risk_level": "critical", "score_impact": 30, "reason": "Images/photos may directly identify people."},
+    {"category": "date_related_personal_data", "purpose": "development_testing", "risk_level": "medium", "score_impact": 12, "reason": "Personal dates can become quasi-identifiers and should be shifted or banded."}
+  ],
+  "masking_recommendations": [
+    {"category": "direct_identifier", "action": "synthetic_replace", "method": "replace with realistic synthetic name", "reason": "Preserves usability while removing direct identification."},
+    {"category": "contact_data", "action": "mask", "method": "mask all but format-safe suffix", "reason": "Avoid exposing reachable contact details."},
+    {"category": "address_location_data", "action": "generalize", "method": "retain country/region only", "reason": "Preserves coarse analytics without full address exposure."},
+    {"category": "date_related_personal_data", "action": "date_shift", "method": "stable date shift per record", "reason": "Preserves relative chronology while reducing identifiability."},
+    {"category": "free_text_risk", "action": "redact", "method": "redact or manually review free text", "reason": "Free text can contain unexpected personal data."},
+    {"category": "image_or_photo_data", "action": "remove", "method": "remove binary image payloads from non-production copies", "reason": "Photos can directly identify people."},
+    {"category": "employee_identifier", "action": "mask", "method": "tokenize employee identifiers", "reason": "Employee keys can identify internal people."},
+    {"category": "business_identifier", "action": "preserve", "method": "leave unchanged", "reason": "Operational identifiers are not personal data by default in Northwind."}
+  ]
+}

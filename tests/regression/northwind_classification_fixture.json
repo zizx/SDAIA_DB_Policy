@@ -1,0 +1,36 @@
+{
+  "cases": [
+    {
+      "table": "Orders",
+      "column": "OrderID",
+      "data_type": "integer",
+      "is_primary_key": true,
+      "samples": [10248],
+      "expected_category": "business_identifier"
+    },
+    {
+      "table": "Products",
+      "column": "ProductName",
+      "data_type": "varchar",
+      "is_primary_key": false,
+      "samples": ["Chai"],
+      "expected_category": "non_personal"
+    },
+    {
+      "table": "Employees",
+      "column": "HomePhone",
+      "data_type": "varchar",
+      "is_primary_key": false,
+      "samples": ["(206) 555-9857"],
+      "expected_category": "contact_data"
+    },
+    {
+      "table": "Employees",
+      "column": "Photo",
+      "data_type": "bytea",
+      "is_primary_key": false,
+      "samples": ["http://accweb/emmployees/davolio.bmp"],
+      "expected_category": "image_or_photo_data"
+    }
+  ]
+}

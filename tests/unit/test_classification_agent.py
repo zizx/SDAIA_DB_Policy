@@ -1,0 +1,73 @@
+import unittest
+
+from app.agents.classification_agent import PersonalDataClassificationAgent
+from app.schemas.classification import ClassificationCategory
+from app.schemas.column_profile import ColumnProfile
+from app.services.deterministic_signals import apply_deterministic_signals
+from app.services.policy_loader import load_policy_pack
+
+
+class ClassificationAgentTests(unittest.TestCase):
+    def test_expected_northwind_classifications(self):
+        policy = load_policy_pack()
+        profiles = apply_deterministic_signals(
+            [
+                self.profile("Orders", "OrderID", is_primary_key=True),
+                self.profile("Products", "ProductID", is_primary_key=True),
+                self.profile("Categories", "CategoryID", is_primary_key=True),
+                self.profile("Employees", "FirstName", samples=["Nancy"]),
+                self.profile("Employees", "LastName", samples=["Davolio"]),
+                self.profile("Employees", "HomePhone", samples=["(206) 555-9857"]),
+                self.profile("Employees", "BirthDate", data_type="date", samples=["1948-12-08"]),
+                self.profile("Employees", "Address", samples=["507 - 20th Ave. E."]),
+                self.profile("Employees", "Photo", data_type="bytea", samples=["<binary>"]),
+                self.profile("Employees", "Notes", samples=["Education includes a BA."]),
+                self.profile("Customers", "ContactName", samples=["Maria Anders"]),
+                self.profile("Customers", "Phone", samples=["030-0074321"]),
+                self.profile("Orders", "ShipAddress", samples=["Obere Str. 57"]),
+                self.profile("Products", "ProductName", samples=["Chai"]),
+                self.profile("Categories", "CategoryName", samples=["Beverages"]),
+            ],
+            policy,
+        )
+
+        results, _ = PersonalDataClassificationAgent().run("scan-1", profiles, policy)
+        categories = {result.identifier: result.category for result in results}
+
+        self.assertEqual(categories["Orders.OrderID"], ClassificationCategory.BUSINESS_IDENTIFIER)
+        self.assertEqual(categories["Products.ProductID"], ClassificationCategory.BUSINESS_IDENTIFIER)
+        self.assertEqual(categories["Categories.CategoryID"], ClassificationCategory.BUSINESS_IDENTIFIER)
+        self.assertEqual(categories["Employees.FirstName"], ClassificationCategory.DIRECT_IDENTIFIER)
+        self.assertEqual(categories["Employees.LastName"], ClassificationCategory.DIRECT_IDENTIFIER)
+        self.assertEqual(categories["Employees.HomePhone"], ClassificationCategory.CONTACT_DATA)
+        self.assertEqual(categories["Employees.BirthDate"], ClassificationCategory.DATE_RELATED_PERSONAL_DATA)
+        self.assertEqual(categories["Employees.Address"], ClassificationCategory.ADDRESS_LOCATION_DATA)
+        self.assertEqual(categories["Employees.Photo"], ClassificationCategory.IMAGE_OR_PHOTO_DATA)
+        self.assertEqual(categories["Employees.Notes"], ClassificationCategory.FREE_TEXT_RISK)
+        self.assertEqual(categories["Customers.ContactName"], ClassificationCategory.DIRECT_IDENTIFIER)
+        self.assertEqual(categories["Customers.Phone"], ClassificationCategory.CONTACT_DATA)
+        self.assertEqual(categories["Orders.ShipAddress"], ClassificationCategory.ADDRESS_LOCATION_DATA)
+        self.assertEqual(categories["Products.ProductName"], ClassificationCategory.NON_PERSONAL)
+        self.assertEqual(categories["Categories.CategoryName"], ClassificationCategory.NON_PERSONAL)
+
+    def profile(
+        self,
+        table,
+        column,
+        data_type="varchar",
+        samples=None,
+        is_primary_key=False,
+    ):
+        return ColumnProfile(
+            table=table,
+            column=column,
+            data_type=data_type,
+            is_nullable=True,
+            is_primary_key=is_primary_key,
+            row_count=10,
+            sample_values=samples or [],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

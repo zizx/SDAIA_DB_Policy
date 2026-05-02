@@ -1,0 +1,8 @@
+.env
+.venv/
+.data/
+.pytest_cache/
+__pycache__/
+*.pyc
+.DS_Store
+pddb_compliance.egg-info/
