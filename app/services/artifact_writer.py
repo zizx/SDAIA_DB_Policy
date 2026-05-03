@@ -22,6 +22,7 @@ class RunArtifactWriter:
         self._write_jsonl(run_dir / "tool_calls.jsonl", [item.model_dump(mode="json") for item in state.tool_call_records])
         self._write_jsonl(run_dir / "validation_events.jsonl", [item.model_dump(mode="json") for item in state.validation_events])
         self._write_jsonl(run_dir / "branch_decisions.jsonl", [item.model_dump(mode="json") for item in state.branch_decisions])
+        self._write_json(run_dir / "agent_handoffs.json", state.agent_handoffs)
         self._write_json(run_dir / "human_review_items.json", [item.model_dump(mode="json") for item in state.pending_review_items])
         self._write_json(run_dir / "replay_comparisons.json", state.replay_comparisons)
         self._write_json(run_dir / "prompt_eval_summary.json", self._prompt_eval_summary(state))
@@ -92,6 +93,7 @@ class RunArtifactWriter:
             "prompt_versions": state.prompt_versions,
             "agents_enabled": [event.name for event in state.agent_timeline if event.kind == "agent"],
             "tools_enabled": sorted({record.tool_name for record in state.tool_call_records}),
+            "handoffs_recorded": sorted(state.agent_handoffs),
             "status": state.status,
             "overall_score": state.risk_scores.overall_score if state.risk_scores else None,
             "artifact_version": "multi-agent-demo-v1",

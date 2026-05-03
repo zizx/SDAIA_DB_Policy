@@ -6,6 +6,8 @@ from typing import Any
 from app.schemas.classification import ClassificationResult
 from app.schemas.column_profile import ColumnProfile
 from app.schemas.compliance import ComplianceFinding
+from app.schemas.debug import ReviewItem
+from app.schemas.masking import MaskingPlanItem
 from app.schemas.policy import PolicyRulePack
 
 
@@ -85,6 +87,18 @@ def profile_handoff(profiles: list[ColumnProfile], *, sample_limit: int = 3) -> 
     ]
 
 
+def profile_summary(profiles: list[ColumnProfile]) -> dict[str, Any]:
+    table_counts = Counter(profile.table for profile in profiles)
+    return {
+        "column_count": len(profiles),
+        "table_count": len(table_counts),
+        "tables": sorted(table_counts),
+        "columns_with_samples": sum(1 for profile in profiles if profile.sample_values),
+        "columns_with_policy_signals": sum(1 for profile in profiles if profile.deterministic_signals),
+        "top_tables_by_column_count": dict(table_counts.most_common(10)),
+    }
+
+
 def classification_handoff(
     classifications: list[ClassificationResult],
     *,
@@ -113,3 +127,46 @@ def finding_handoff(findings: list[ComplianceFinding], *, limit: int = 24) -> li
 
 def classification_summary(classifications: list[ClassificationResult]) -> dict[str, int]:
     return dict(Counter(result.category.value for result in classifications))
+
+
+def review_handoff(review_items: list[ReviewItem], *, limit: int = 24) -> dict[str, Any]:
+    pending = [item for item in review_items if item.status == "pending"]
+    category_counts = Counter(
+        str(item.proposed_output.get("category"))
+        for item in pending
+        if item.proposed_output.get("category")
+    )
+    return {
+        "pending_count": len(pending),
+        "category_counts": dict(category_counts),
+        "items": [
+            {
+                "identifier": f"{item.table}.{item.column}",
+                "reason": item.reason,
+                "status": item.status.value if hasattr(item.status, "value") else str(item.status),
+                "proposed_category": item.proposed_output.get("category"),
+                "confidence": item.proposed_output.get("confidence"),
+                "sample_values": list(item.evidence.get("sample_values") or [])[:5],
+                "sample_summary": item.evidence.get("sample_summary"),
+            }
+            for item in pending[:limit]
+        ],
+    }
+
+
+def score_handoff(findings: list[ComplianceFinding], *, limit: int = 12) -> dict[str, Any]:
+    return {
+        "finding_count": len(findings),
+        "principle_counts": dict(Counter(finding.principle for finding in findings)),
+        "status_counts": dict(Counter(finding.status for finding in findings)),
+        "risk_counts": dict(Counter(finding.risk_level.value for finding in findings)),
+        "finding_samples": finding_handoff(findings, limit=limit),
+    }
+
+
+def masking_handoff(masking_plan: list[MaskingPlanItem], *, limit: int = 24) -> dict[str, Any]:
+    return {
+        "masking_decision_count": len(masking_plan),
+        "action_counts": dict(Counter(item.action.value for item in masking_plan)),
+        "decision_samples": [item.model_dump(mode="json") for item in masking_plan[:limit]],
+    }

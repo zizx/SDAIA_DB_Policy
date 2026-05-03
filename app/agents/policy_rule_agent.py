@@ -54,6 +54,7 @@ class PolicyRuleEngineeringAgent:
             "allowed_categories": [category.name for category in fallback_policy.data_categories],
             "allowed_detector_types": ["regex", "keyword", "data_type", "context"],
             "max_detection_rules": 12,
+            "policy_source_document": source_text,
             "policy_source": self._compact_source(source_text),
         }
         generation_mode = "approved_default_pack"
@@ -122,6 +123,7 @@ class PolicyRuleEngineeringAgent:
                         "rule_inventory": rule_inventory,
                         "validation_errors": [],
                         "normalization_notes": ["Reused cached validated AI policy output for unchanged source, prompt, and model."],
+                        "llm_payload_preview": policy_source_payload,
                         "llm_error": None,
                         "llm_response": cached_metadata.get("llm_response"),
                     },

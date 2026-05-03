@@ -10,6 +10,14 @@ Your task is to classify each ColumnProfile in the user payload by using:
 
 Return only schema-valid structured output.
 
+Strict batch boundary:
+
+- Classify only the profiles listed in `current_agent_task.allowed_identifiers`.
+- Return exactly one object for each item in `current_agent_task.allowed_table_columns`.
+- Use the `table` and `column` strings exactly as provided. Do not rename, normalize, convert to snake_case, or infer alternate database naming conventions.
+- Treat `previous_agent_context` as background context only. It explains what earlier agents learned, but it is not the list of columns to classify in this batch.
+- Never classify a table or column that appears only in `previous_agent_context`.
+
 Use the samples and table context to challenge generic keyword matches:
 
 - A generic `name` keyword does not automatically mean a person. Product names, category names, state/region names, territory names, and company names are usually business/reference data unless samples identify a natural person.

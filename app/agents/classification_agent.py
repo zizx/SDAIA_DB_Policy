@@ -125,7 +125,9 @@ class PersonalDataClassificationAgent:
         profiles: list[ColumnProfile],
         policy: PolicyRulePack,
         batch_size: int = 15,
+        previous_agent_context: dict | None = None,
     ) -> tuple[list[ClassificationResult], DebugRecord]:
+        previous_agent_context = previous_agent_context or {}
         results: list[ClassificationResult] = []
         for offset in range(0, len(profiles), batch_size):
             for profile in profiles[offset : offset + batch_size]:
@@ -155,11 +157,12 @@ class PersonalDataClassificationAgent:
             if review_profiles:
                 max_profiles = int(os.getenv("PDDB_LLM_MAX_REVIEW_PROFILES", "60"))
                 llm_batch_size = max(1, int(os.getenv("PDDB_LLM_REVIEW_BATCH_SIZE", "8")))
-                llm_batch_retries = max(0, int(os.getenv("PDDB_LLM_BATCH_RETRIES", "2")))
+                llm_batch_retries = max(0, int(os.getenv("PDDB_LLM_BATCH_RETRIES", "1")))
                 llm_batch_retry_delay_seconds = max(
                     0.0,
                     float(os.getenv("PDDB_LLM_BATCH_RETRY_DELAY_SECONDS", "2")),
                 )
+                fail_fast_on_batch_failure = os.getenv("PDDB_LLM_FAIL_FAST_ON_BATCH_FAILURE", "true").lower() != "false"
                 selected_profiles = self._select_llm_review_profiles(review_pairs, max_profiles)
                 llm_submitted_count = len(selected_profiles)
                 llm_attempted = True
@@ -176,6 +179,7 @@ class PersonalDataClassificationAgent:
                             batch_profiles,
                             policy,
                             prompt_text,
+                            previous_agent_context=previous_agent_context,
                             max_retries=llm_batch_retries,
                             retry_delay_seconds=llm_batch_retry_delay_seconds,
                         )
@@ -185,7 +189,11 @@ class PersonalDataClassificationAgent:
                                 "batch": batch_number,
                                 "profiles": len(batch_profiles),
                                 "attempts": attempts,
-                                "payload_preview": self._classification_payload(batch_profiles, policy),
+                                "payload_preview": self._classification_payload(
+                                    batch_profiles,
+                                    policy,
+                                    previous_agent_context,
+                                ),
                                 "response": response,
                             }
                         )
@@ -219,6 +227,8 @@ class PersonalDataClassificationAgent:
                             }
                         )
                         llm_errors.append(f"batch {batch_number}: {error}")
+                        if fail_fast_on_batch_failure:
+                            break
                 llm_elapsed_ms = elapsed_ms(timer)
                 if llm_errors:
                     fallback_used = True
@@ -256,6 +266,7 @@ class PersonalDataClassificationAgent:
                 "llm_failed_batches": llm_failed_batches,
                 "policy_handoff": policy_handoff(policy),
                 "llm_payload_preview": {
+                    "previous_agent_context": previous_agent_context,
                     "policy_handoff": policy_handoff(policy),
                     "selected_profile_count": len(selected_profiles),
                     "selected_profiles": profile_handoff(selected_profiles[:16]),
@@ -274,6 +285,7 @@ class PersonalDataClassificationAgent:
                     "submitted_batches": llm_batch_count,
                     "batch_size": configured_llm_batch_size,
                     "sample_values_per_profile": 3,
+                    "previous_agent_context": previous_agent_context,
                     "policy_handoff": policy_handoff(policy),
                 },
                 outcome=(
@@ -309,6 +321,9 @@ class PersonalDataClassificationAgent:
                 "llm_batch_timings": llm_batch_timings,
                 "llm_retry_count": llm_retry_count,
                 "llm_failed_batches": llm_failed_batches,
+                "llm_fail_fast_on_batch_failure": (
+                    fail_fast_on_batch_failure if llm_attempted and llm_submitted_count else None
+                ),
             },
             product_assessment=assessment(
                 attempted=llm_attempted,
@@ -328,6 +343,7 @@ class PersonalDataClassificationAgent:
         policy: PolicyRulePack,
         prompt_text: str | None,
         *,
+        previous_agent_context: dict | None = None,
         max_retries: int,
         retry_delay_seconds: float,
     ) -> tuple[dict, int, list[dict[str, object]]]:
@@ -340,6 +356,7 @@ class PersonalDataClassificationAgent:
                         review_profiles,
                         policy,
                         prompt_text,
+                        previous_agent_context,
                     ),
                     attempt,
                     retry_errors,
@@ -366,6 +383,10 @@ class PersonalDataClassificationAgent:
             "temporarily",
             "try again",
             "retry shortly",
+            "invented or changed column name",
+            "did not return classifications for profiles",
+            "invalid classification",
+            "missing classification",
         ]
         return any(marker in text for marker in retry_markers)
 
@@ -655,8 +676,13 @@ class PersonalDataClassificationAgent:
         review_profiles: list[ColumnProfile],
         policy: PolicyRulePack,
         prompt_text: str | None = None,
+        previous_agent_context: dict | None = None,
     ) -> dict:
-        payload = self._classification_payload(review_profiles, policy)
+        payload = self._classification_payload(
+            review_profiles,
+            policy,
+            previous_agent_context or {},
+        )
         return self.llm_client.request_json(
             name="classification_batch",
             system=(
@@ -664,8 +690,12 @@ class PersonalDataClassificationAgent:
                 + "\n"
                 "You classify relational database column profiles for policy-aligned privacy review. "
                 "Use the policy_handoff from the Policy Rule Engineering Agent as binding context. "
-                "Only use provided table and column names. Return JSON with a 'classifications' array. "
-                "Do not invent columns. Mark low-confidence cases for human review."
+                "Classify only the profiles listed in current_agent_task.allowed_identifiers. "
+                "The previous_agent_context is background only; never copy table or column names from it "
+                "unless they also appear in column_profiles for this batch. "
+                "Return exactly one classification for each current batch profile and no other columns. "
+                "Do not invent, rename, normalize, or snake_case table or column names. "
+                "Mark low-confidence cases for human review."
             ),
             payload=payload,
             json_schema={
@@ -673,6 +703,8 @@ class PersonalDataClassificationAgent:
                 "properties": {
                     "classifications": {
                         "type": "array",
+                        "minItems": len(review_profiles),
+                        "maxItems": len(review_profiles),
                         "items": {
                             "type": "object",
                             "properties": {
@@ -710,8 +742,30 @@ class PersonalDataClassificationAgent:
         self,
         review_profiles: list[ColumnProfile],
         policy: PolicyRulePack,
+        previous_agent_context: dict | None = None,
     ) -> dict:
+        allowed_table_columns = [
+            {
+                "identifier": profile.identifier,
+                "table": profile.table,
+                "column": profile.column,
+            }
+            for profile in review_profiles
+        ]
         return {
+            "previous_agent_context": previous_agent_context or {},
+            "current_agent_task": {
+                "task": "classify_current_batch_only",
+                "allowed_identifiers": [profile.identifier for profile in review_profiles],
+                "allowed_table_columns": allowed_table_columns,
+                "required_output_count": len(review_profiles),
+                "strict_rules": [
+                    "Return exactly one classification per allowed identifier.",
+                    "Use table and column strings exactly as provided in allowed_table_columns.",
+                    "Do not classify columns that appear only in previous_agent_context.",
+                    "Do not convert column names between snake_case and compact names.",
+                ],
+            },
             "policy_handoff": policy_handoff(policy),
             "allowed_categories": [category.value for category in ClassificationCategory],
             "allowed_sensitivities": [sensitivity.value for sensitivity in Sensitivity],

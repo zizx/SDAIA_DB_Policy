@@ -110,6 +110,7 @@ class ScanState(BaseModel):
     validation_attempts: dict[str, int] = Field(default_factory=dict)
     pending_review_items: list[ReviewItem] = Field(default_factory=list)
     agent_artifact_paths: dict[str, str] = Field(default_factory=dict)
+    agent_handoffs: dict[str, Any] = Field(default_factory=dict)
     prompt_versions: dict[str, str] = Field(default_factory=dict)
     human_corrections: list[dict[str, Any]] = Field(default_factory=list)
     replay_comparisons: list[dict[str, Any]] = Field(default_factory=list)

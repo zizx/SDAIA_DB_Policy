@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import Counter
 from datetime import datetime, timezone
 import os
-from typing import Callable
+from typing import Any, Callable
 from uuid import uuid4
 
 from app.agents.classification_agent import PersonalDataClassificationAgent
@@ -26,7 +26,15 @@ from app.services.artifact_writer import artifact_writer
 from app.services.db_adapters import DatabaseAdapterRegistry
 from app.services.model_factory import create_langchain_agent
 from app.services.agent_trace import assessment, elapsed_ms, llm_conversation, llm_metrics, start_timer
-from app.services.agent_context import policy_handoff
+from app.services.agent_context import (
+    classification_handoff,
+    classification_summary,
+    masking_handoff,
+    policy_handoff,
+    profile_summary,
+    review_handoff,
+    score_handoff,
+)
 from app.services.llm_client import LLMClient, LLMUnavailable
 from app.services.prompt_loader import active_prompt_version, load_prompt
 from app.services.schema_profiler import DatabaseProfiler
@@ -280,6 +288,27 @@ class ComplianceWorkflow:
                 on_update(state)
         return state
 
+    def _agent_context(self, state: ScanState, *keys: str) -> dict[str, Any]:
+        return {
+            key: state.agent_handoffs[key]
+            for key in keys
+            if key in state.agent_handoffs
+        }
+
+    def _set_handoff(
+        self,
+        state: ScanState,
+        key: str,
+        agent_name: str,
+        prompt_version: str,
+        payload: dict[str, Any],
+    ) -> None:
+        state.agent_handoffs[key] = {
+            "agent_name": agent_name,
+            "prompt_version": prompt_version,
+            "payload": payload,
+        }
+
     def _run_policy_node(self, state: ScanState) -> None:
         event = self._begin(state, "Policy Rule Engineering Agent", "Deriving policy rules from source policy")
         self._prepare_create_agent(state, "Policy Rule Engineering Agent", "policy_rule_agent")
@@ -295,6 +324,27 @@ class ComplianceWorkflow:
         )
         self._attach_agent_warning(event, debug)
         self._enforce_required_ai_agent_success(state, event, debug)
+        self._set_handoff(
+            state,
+            "policy_rule_agent",
+            event.name,
+            debug.prompt_version,
+            {
+                "policy_summary": {
+                    "policy_id": policy.policy_id,
+                    "policy_name": policy.policy_name,
+                    "policy_version": policy.policy_version,
+                    "principles": [principle.name for principle in policy.principles],
+                    "data_categories": [category.name for category in policy.data_categories],
+                    "detection_rule_count": len(policy.detection_rules),
+                    "risk_rule_count": len(policy.risk_rules),
+                },
+                "policy_interpretation": debug.output.get("policy_interpretation"),
+                "risk_focus": debug.output.get("risk_focus", []),
+                "feasibility_notes": debug.output.get("feasibility_notes", []),
+                "rule_inventory": debug.output.get("rule_inventory", {}),
+            },
+        )
         self._complete(event, f"Prepared {policy.policy_name} {policy.policy_version}")
         self._branch(state, event.name, BranchDecisionValue.VALID, "Policy Validation Gate", "Policy pack generated or loaded.")
 
@@ -369,7 +419,9 @@ class ComplianceWorkflow:
         rejected_llm_outputs: list[dict] = []
         discovery_interpretation = self._local_discovery_interpretation(profiles, tables, signal_count)
         discovery_deadline_seconds = int(os.getenv("PDDB_DISCOVERY_LLM_TIMEOUT_SECONDS", "60"))
+        previous_context = self._agent_context(state, "policy_rule_agent")
         discovery_payload = {
+            "previous_agent_context": previous_context,
             "database": state.scan_config.get("database"),
             "privacy_mode": state.privacy_mode.value,
             "sample_size": state.scan_config.get("sample_size"),
@@ -496,6 +548,7 @@ class ComplianceWorkflow:
                         "column_profiles": len(profiles),
                         "deterministic_signals": signal_count,
                         "profile_samples": min(len(profiles), 18),
+                        "previous_agent_context": previous_context,
                         "policy_handoff": policy_handoff(state.policy_rule_pack, detection_limit=12, risk_limit=8),
                         "privacy_mode": state.privacy_mode.value,
                         "retry_count": discovery_retry_count,
@@ -536,6 +589,22 @@ class ComplianceWorkflow:
                 fallback_used=fallback_used,
                 error=llm_error,
             )
+        )
+        self._set_handoff(
+            state,
+            "database_discovery_agent",
+            event.name,
+            prompt_version,
+            {
+                "profile_summary": profile_summary(profiles),
+                "discovery_interpretation": discovery_interpretation,
+                "signal_summary": {
+                    "columns_with_signals": signal_summary["columns_with_signals"],
+                    "top_signals": signal_summary["top_signals"],
+                    "regex_rule_count": len(signal_summary["regex_rules_available"]),
+                    "keyword_rule_count": len(signal_summary["keyword_rules_available"]),
+                },
+            },
         )
         self._attach_agent_warning(event, state.debug_records[-1])
         self._enforce_required_ai_agent_success(state, event, state.debug_records[-1])
@@ -730,16 +799,37 @@ class ComplianceWorkflow:
         event = self._begin(state, "Personal Data Classification Agent", "Classifying column profiles")
         assert state.policy_rule_pack is not None
         self._prepare_create_agent(state, event.name, "classification_agent")
+        previous_context = self._agent_context(
+            state,
+            "policy_rule_agent",
+            "database_discovery_agent",
+        )
         results, debug = self.classification_agent.run(
             state.scan_id,
             state.column_profiles,
             state.policy_rule_pack,
+            previous_agent_context=previous_context,
         )
         state.classification_results = results
         debug.prompt_version = state.prompt_versions.get("classification_agent", debug.prompt_version)
         state.debug_records.append(debug)
         self._attach_agent_warning(event, debug)
         self._enforce_required_ai_agent_success(state, event, debug)
+        self._set_handoff(
+            state,
+            "classification_agent",
+            event.name,
+            debug.prompt_version,
+            {
+                "classification_summary": classification_summary(results),
+                "classification_samples": classification_handoff(results, limit=36),
+                "review_required_identifiers": [
+                    result.identifier
+                    for result in results
+                    if result.requires_human_review or result.category == ClassificationCategory.UNKNOWN
+                ],
+            },
+        )
         self._complete(event, f"Classified {len(results)} columns")
         self._branch(state, event.name, BranchDecisionValue.VALID, "Classification Validation Gate", "Classification output produced.")
 
@@ -827,6 +917,12 @@ class ComplianceWorkflow:
         critic_items = self._critic_classification_summaries(state.classification_results)
         prompt_version = state.prompt_versions.get("classification_critic_agent", "classification_critic_agent_v2.0")
         prompt_text = load_prompt(prompt_version) or ""
+        previous_context = self._agent_context(
+            state,
+            "policy_rule_agent",
+            "database_discovery_agent",
+            "classification_agent",
+        )
         llm_attempted = False
         llm_elapsed_ms = None
         llm_error = None
@@ -846,6 +942,7 @@ class ComplianceWorkflow:
                         "items that fail confidence, unknown-category, or validation guardrails."
                     ),
                     payload={
+                        "previous_agent_context": previous_context,
                         "policy": state.policy_rule_pack.policy_name if state.policy_rule_pack else "unknown",
                         "policy_handoff": policy_handoff(state.policy_rule_pack) if state.policy_rule_pack else {},
                         "purpose": state.purpose,
@@ -891,6 +988,7 @@ class ComplianceWorkflow:
                             "table names by themselves, or explanations in that array."
                         ),
                         payload={
+                            "previous_agent_context": previous_context,
                             "validation_error": str(validation_exc),
                             "previous_invalid_response": rejected_llm_outputs[-1]["response"],
                             "policy_handoff": policy_handoff(state.policy_rule_pack) if state.policy_rule_pack else {},
@@ -907,6 +1005,10 @@ class ComplianceWorkflow:
                         review_candidates,
                     )
                 llm_output["accepted_added_review_identifiers"] = added
+                state.classification_results = [
+                    known_classifications.get(result.identifier, result)
+                    for result in state.classification_results
+                ]
                 llm_elapsed_ms = elapsed_ms(timer)
             except LLMUnavailable as exc:
                 llm_elapsed_ms = elapsed_ms(timer) if "timer" in locals() else None
@@ -928,6 +1030,7 @@ class ComplianceWorkflow:
                 "review_items": len(review_candidates),
                 "columns": [result.identifier for result in review_candidates[:20]],
                 "llm_payload_preview": {
+                    "previous_agent_context": previous_context,
                     "policy_handoff": policy_handoff(state.policy_rule_pack) if state.policy_rule_pack else {},
                     "allowed_review_identifiers": allowed_review_identifiers,
                     "required_review_identifiers": required_review_identifiers,
@@ -945,6 +1048,7 @@ class ComplianceWorkflow:
                     "guardrail_review_candidates": len(review_candidates),
                     "allowed_review_identifiers": len(allowed_review_identifiers),
                     "classification_items": len(critic_items),
+                    "previous_agent_context": previous_context,
                     "policy_handoff": policy_handoff(state.policy_rule_pack) if state.policy_rule_pack else {},
                     "review_policy": "requires_human_review flag or unknown category",
                     "category_counts": dict(Counter(result.category.value for result in state.classification_results)),
@@ -990,6 +1094,18 @@ class ComplianceWorkflow:
         state.debug_records.append(debug)
         self._attach_agent_warning(event, debug)
         self._enforce_required_ai_agent_success(state, event, debug)
+        self._set_handoff(
+            state,
+            "classification_critic_agent",
+            event.name,
+            prompt_version,
+            {
+                "decision": event.critic_result,
+                "review_identifiers": [result.identifier for result in review_candidates],
+                "accepted_added_review_identifiers": llm_output.get("accepted_added_review_identifiers", []),
+                "llm_rationale": llm_output.get("rationale"),
+            },
+        )
         self._complete(event, f"Critic decision: {event.critic_result}")
         target = "Human Review Gate" if review_candidates else "Compliance & Risk Scoring Agent"
         decision = BranchDecisionValue.HUMAN_REVIEW if review_candidates else BranchDecisionValue.VALID
@@ -1025,7 +1141,24 @@ class ComplianceWorkflow:
                 invalid_identifiers.append(identifier)
                 continue
             if identifier not in existing:
-                review_candidates.append(known_classifications[identifier])
+                result = known_classifications[identifier]
+                rationale = str(llm_output.get("rationale") or "Classification critic requested human review.")
+                evidence = dict(result.evidence or {})
+                evidence["critic_review"] = {
+                    "requested_by": "Classification Critic Agent",
+                    "rationale": rationale[:500],
+                }
+                updated = result.model_copy(
+                    update={
+                        "requires_human_review": True,
+                        "evidence": evidence,
+                        "reason": (
+                            f"{result.reason} Critic requested human review: {rationale[:180]}"
+                        ),
+                    }
+                )
+                known_classifications[identifier] = updated
+                review_candidates.append(updated)
                 existing.add(identifier)
                 added.append(identifier)
         if invalid_identifiers:
@@ -1058,6 +1191,7 @@ class ComplianceWorkflow:
     def _run_human_review_node(self, state: ScanState) -> None:
         event = self._begin(state, "Human Review Gate", "Creating review items for unresolved classifications")
         existing = {f"{item.table}.{item.column}" for item in state.pending_review_items if item.table and item.column}
+        profile_map = {profile.identifier: profile for profile in state.column_profiles}
         created = 0
         for result in state.classification_results:
             if (
@@ -1067,6 +1201,23 @@ class ComplianceWorkflow:
                 continue
             if result.identifier in existing:
                 continue
+            profile = profile_map.get(result.identifier)
+            evidence = dict(result.evidence or {})
+            if profile is not None:
+                evidence.setdefault("data_type", profile.data_type)
+                evidence.setdefault("sample_values", [str(value) for value in profile.sample_values[:5]])
+                evidence.setdefault("sample_shapes", [self._sample_shape(value) for value in profile.sample_values[:5]])
+                evidence.setdefault("deterministic_signals", profile.deterministic_signals[:8])
+                evidence.setdefault(
+                    "schema_context",
+                    {
+                        "primary_key": profile.is_primary_key,
+                        "foreign_key": profile.is_foreign_key,
+                        "referenced_table": profile.referenced_table,
+                        "nullable": profile.is_nullable,
+                        "row_count": profile.row_count,
+                    },
+                )
             state.pending_review_items.append(
                 ReviewItem(
                     review_id=f"{state.scan_id}:{result.identifier}",
@@ -1075,7 +1226,7 @@ class ComplianceWorkflow:
                     table=result.table,
                     column=result.column,
                     reason=result.reason,
-                    evidence=result.evidence,
+                    evidence=evidence,
                     proposed_output=result.model_dump(mode="json"),
                 )
             )
@@ -1099,6 +1250,13 @@ class ComplianceWorkflow:
                 validation_status=ValidationStatus.PASSED,
             )
         )
+        self._set_handoff(
+            state,
+            "human_review_gate",
+            event.name,
+            "human_review_gate_v1.0",
+            review_handoff(state.pending_review_items),
+        )
         self._complete(event, f"Created {created} review items")
         self._branch(state, event.name, BranchDecisionValue.VALID, "Compliance & Risk Scoring Agent", "Review items recorded; scan continues with review flags.")
 
@@ -1106,11 +1264,20 @@ class ComplianceWorkflow:
         event = self._begin(state, "Compliance & Risk Scoring Agent", "Scoring compliance risk")
         assert state.policy_rule_pack is not None
         self._prepare_create_agent(state, event.name, "compliance_scoring_agent")
+        previous_context = self._agent_context(
+            state,
+            "policy_rule_agent",
+            "database_discovery_agent",
+            "classification_agent",
+            "classification_critic_agent",
+            "human_review_gate",
+        )
         findings, scores, debug = self.scoring_agent.run(
             state.scan_id,
             state.classification_results,
             state.policy_rule_pack,
             state.purpose,
+            previous_agent_context=previous_context,
         )
         state.compliance_results = findings
         state.risk_scores = scores
@@ -1118,6 +1285,16 @@ class ComplianceWorkflow:
         state.debug_records.append(debug)
         self._attach_agent_warning(event, debug)
         self._enforce_required_ai_agent_success(state, event, debug)
+        self._set_handoff(
+            state,
+            "compliance_scoring_agent",
+            event.name,
+            debug.prompt_version,
+            {
+                "risk_scores": scores.model_dump(mode="json"),
+                "score_handoff": score_handoff(findings),
+            },
+        )
         self._complete(event, f"Generated {len(findings)} findings; score {scores.overall_score}/100")
         self._branch(state, event.name, BranchDecisionValue.VALID, "Scoring Validation Gate", "Scoring output produced.")
 
@@ -1151,6 +1328,15 @@ class ComplianceWorkflow:
         assert state.policy_rule_pack is not None
         assert state.risk_scores is not None
         self._prepare_create_agent(state, event.name, "remediation_reporting_agent")
+        previous_context = self._agent_context(
+            state,
+            "policy_rule_agent",
+            "database_discovery_agent",
+            "classification_agent",
+            "classification_critic_agent",
+            "human_review_gate",
+            "compliance_scoring_agent",
+        )
         plan, preview, report, debug = self.reporting_agent.run(
             scan_id=state.scan_id,
             profiles=state.column_profiles,
@@ -1162,6 +1348,7 @@ class ComplianceWorkflow:
             timeline=state.agent_timeline,
             enable_masking_preview=bool(state.scan_config.get("enable_masking_preview", True)),
             pending_review_items=state.pending_review_items,
+            previous_agent_context=previous_context,
         )
         state.masking_plan = plan
         state.masking_preview = preview
@@ -1171,6 +1358,22 @@ class ComplianceWorkflow:
         state.debug_records.append(debug)
         self._attach_agent_warning(event, debug)
         self._enforce_required_ai_agent_success(state, event, debug)
+        self._set_handoff(
+            state,
+            "remediation_reporting_agent",
+            event.name,
+            debug.prompt_version,
+            {
+                "masking_handoff": masking_handoff(plan),
+                "report_summary": {
+                    "overall_score": report.risk_scores.get("overall_score"),
+                    "human_review_summary": report.human_review_summary,
+                    "llm_warnings": report.llm_warnings,
+                    "key_risks": report.key_risks[:8],
+                    "remediation_actions": report.remediation_actions[:8],
+                },
+            },
+        )
         self._complete(event, f"Generated {len(plan)} masking decisions")
         self._branch(state, event.name, BranchDecisionValue.VALID, "Masking Validation Gate", "Masking output produced.")
 
@@ -1222,8 +1425,19 @@ class ComplianceWorkflow:
             privacy_limitation = (
                 f"Privacy mode: {state.privacy_mode.value}. Sample persistence and external LLM use should be reviewed before non-demo use."
             )
-            if llm_warnings and not any("LLM calls" in limitation for limitation in limitations):
+            fallback_warnings = [
+                warning
+                for warning in llm_warnings
+                if any(
+                    marker in warning.lower()
+                    for marker in ("fallback", "failed", "unavailable", "required llm call failed")
+                )
+            ]
+            slow_warnings = [warning for warning in llm_warnings if "slow" in warning.lower()]
+            if fallback_warnings and not any("fallback" in limitation.lower() for limitation in limitations):
                 limitations.append("One or more LLM calls used fallback behavior; review the Agent Trace before relying on the report.")
+            if slow_warnings and not any("slow" in limitation.lower() for limitation in limitations):
+                limitations.append("One or more LLM calls were slow; review agent timing before using this configuration for a live demo.")
             markdown = state.report.markdown
             if llm_warnings and "## LLM Warnings" not in markdown:
                 markdown = "\n".join([markdown, "", "## LLM Warnings", *[f"- {warning}" for warning in llm_warnings]])
@@ -1240,6 +1454,35 @@ class ComplianceWorkflow:
                     "markdown": markdown,
                 }
             )
+        previous_context = self._agent_context(
+            state,
+            "policy_rule_agent",
+            "database_discovery_agent",
+            "classification_agent",
+            "classification_critic_agent",
+            "human_review_gate",
+            "compliance_scoring_agent",
+            "remediation_reporting_agent",
+        )
+        self._set_handoff(
+            state,
+            "report_agent",
+            event.name,
+            "report_agent_v1.0",
+            {
+                "status": state.status,
+                "overall_score": state.risk_scores.overall_score if state.risk_scores else None,
+                "pending_review_items": len(state.pending_review_items),
+                "artifact_outputs": [
+                    "run_manifest.json",
+                    "workflow_state_snapshot.json",
+                    "agent_handoffs.json",
+                    "agent_traces/*.json",
+                    "exports/report.md",
+                    "exports/report.json",
+                ],
+            },
+        )
         state.debug_records.append(
             DebugRecord(
                 scan_id=state.scan_id,
@@ -1247,7 +1490,10 @@ class ComplianceWorkflow:
                 prompt_version="report_agent_v1.0",
                 model="report-finalizer",
                 input_summary={"report_available": state.report is not None},
-                output={"overall_score": state.risk_scores.overall_score if state.risk_scores else None},
+                output={
+                    "overall_score": state.risk_scores.overall_score if state.risk_scores else None,
+                    "previous_agent_context": previous_context,
+                },
                 validation_status=ValidationStatus.PASSED,
             )
         )

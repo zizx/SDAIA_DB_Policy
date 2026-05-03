@@ -32,7 +32,9 @@ class ComplianceRiskScoringAgent:
         classifications: list[ClassificationResult],
         policy: PolicyRulePack,
         purpose: str,
+        previous_agent_context: dict | None = None,
     ) -> tuple[list[ComplianceFinding], RiskScores, DebugRecord]:
+        previous_agent_context = previous_agent_context or {}
         findings: list[ComplianceFinding] = []
         column_scores: dict[str, int] = {}
         risk_lookup = {
@@ -135,6 +137,7 @@ class ComplianceRiskScoringAgent:
                     policy,
                     purpose,
                     prompt_text,
+                    previous_agent_context,
                 )
                 llm_elapsed_ms = elapsed_ms(timer)
             except LLMUnavailable as exc:
@@ -161,6 +164,7 @@ class ComplianceRiskScoringAgent:
                     scores,
                     policy,
                     purpose,
+                    previous_agent_context,
                 ),
                 "llm_error": llm_error,
                 "llm_response": llm_response,
@@ -175,6 +179,7 @@ class ComplianceRiskScoringAgent:
                     "principle_scores": scores.principle_scores,
                     "finding_samples": min(len(findings), 12),
                     "policy_handoff": policy_handoff(policy),
+                    "previous_agent_context": previous_agent_context,
                     "classification_categories": classification_summary(classifications),
                 },
                 outcome=(
@@ -286,8 +291,16 @@ class ComplianceRiskScoringAgent:
         policy: PolicyRulePack,
         purpose: str,
         prompt_text: str | None = None,
+        previous_agent_context: dict | None = None,
     ) -> tuple[RiskScores, dict]:
-        payload = self._scoring_payload(classifications, findings, scores, policy, purpose)
+        payload = self._scoring_payload(
+            classifications,
+            findings,
+            scores,
+            policy,
+            purpose,
+            previous_agent_context or {},
+        )
         response = self.llm_client.request_json(
             name="risk_explanations",
             system=(
@@ -325,8 +338,10 @@ class ComplianceRiskScoringAgent:
         scores: RiskScores,
         policy: PolicyRulePack,
         purpose: str,
+        previous_agent_context: dict | None = None,
     ) -> dict:
         return {
+            "previous_agent_context": previous_agent_context or {},
             "policy_handoff": policy_handoff(policy),
             "purpose": purpose,
             "overall_score": scores.overall_score,

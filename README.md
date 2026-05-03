@@ -10,6 +10,19 @@ The initial implementation follows the PRD/SRS split:
 
 ## Run
 
+Fast path:
+
+```bash
+./scripts/start_app.sh
+```
+
+On macOS, you can also double-click `start_app.command` in the project folder.
+Both launchers start the FastAPI app at `http://127.0.0.1:8000/` and open it in
+the browser. If the virtual environment or dependencies are missing, the script
+creates/installs them first.
+
+Manual setup:
+
 ```bash
 python -m venv .venv
 . .venv/bin/activate

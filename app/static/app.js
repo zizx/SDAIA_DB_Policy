@@ -1172,6 +1172,8 @@ function renderFindingEvidence(finding) {
   const evidence = finding.evidence || {};
   const signals = evidence.deterministic_signals || [];
   const samples = evidence.sample_values || evidence.sampleValues || [];
+  const sampleSummary = evidence.sample_summary || evidence.sampleSummary;
+  const policySignals = evidence.policy_signals || evidence.policySignals || [];
   const details = [];
   if (evidence.data_type) {
     details.push(`Type: ${evidence.data_type}`);
@@ -1179,8 +1181,13 @@ function renderFindingEvidence(finding) {
   if (Array.isArray(signals) && signals.length) {
     details.push(`Signals: ${signals.slice(0, 5).join(", ")}`);
   }
+  if (Array.isArray(policySignals) && policySignals.length) {
+    details.push(`Policy: ${policySignals.slice(0, 4).join(", ")}`);
+  }
   if (Array.isArray(samples) && samples.length) {
     details.push(`Examples: ${samples.slice(0, 5).map(displayValue).join(" | ")}`);
+  } else if (sampleSummary) {
+    details.push(`Example summary: ${sampleSummary}`);
   }
   if (!details.length) {
     details.push("Metadata only");
@@ -1462,7 +1469,9 @@ function renderReviewQueue() {
 function renderReviewEvidence(item) {
   const evidence = item.evidence || {};
   const sampleValues = evidence.sample_values || evidence.sampleValues;
+  const sampleSummary = evidence.sample_summary || evidence.sampleSummary;
   const signals = evidence.deterministic_signals || [];
+  const policySignals = evidence.policy_signals || evidence.policySignals || [];
   const details = [];
   if (evidence.data_type) {
     details.push(`Type: ${evidence.data_type}`);
@@ -1470,8 +1479,13 @@ function renderReviewEvidence(item) {
   if (Array.isArray(signals) && signals.length) {
     details.push(`Signals: ${signals.slice(0, 5).join(", ")}`);
   }
+  if (Array.isArray(policySignals) && policySignals.length) {
+    details.push(`Policy: ${policySignals.slice(0, 4).join(", ")}`);
+  }
   if (Array.isArray(sampleValues) && sampleValues.length) {
     details.push(`Examples: ${sampleValues.slice(0, 5).map(displayValue).join(" | ")}`);
+  } else if (sampleSummary) {
+    details.push(`Example summary: ${sampleSummary}`);
   }
   if (!details.length) {
     return "";

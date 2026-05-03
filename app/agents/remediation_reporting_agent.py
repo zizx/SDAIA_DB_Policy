@@ -46,7 +46,9 @@ class RemediationMaskingReportingAgent:
         timeline: list[TimelineEvent],
         enable_masking_preview: bool,
         pending_review_items: list[ReviewItem] | None = None,
+        previous_agent_context: dict | None = None,
     ) -> tuple[list[MaskingPlanItem], list[MaskingPlanItem], ComplianceReport, DebugRecord]:
+        previous_agent_context = previous_agent_context or {}
         masking_plan = self.masking_service.generate_plan(profiles, classifications, policy)
         masking_preview = masking_plan if enable_masking_preview else []
         report = self.report_renderer.render(
@@ -69,7 +71,11 @@ class RemediationMaskingReportingAgent:
             try:
                 llm_attempted = True
                 timer = start_timer()
-                report, llm_response = self._enhance_report(report, prompt_text)
+                report, llm_response = self._enhance_report(
+                    report,
+                    prompt_text,
+                    previous_agent_context,
+                )
                 llm_elapsed_ms = elapsed_ms(timer)
             except LLMUnavailable as exc:
                 llm_elapsed_ms = elapsed_ms(timer) if "timer" in locals() else None
@@ -90,7 +96,7 @@ class RemediationMaskingReportingAgent:
             output={
                 "masking_plan_items": len(masking_plan),
                 "report_overall_score": report.risk_scores.get("overall_score"),
-                "llm_payload_preview": self._report_payload(report),
+                "llm_payload_preview": self._report_payload(report, previous_agent_context),
                 "llm_error": llm_error,
                 "llm_response": llm_response,
             },
@@ -104,6 +110,7 @@ class RemediationMaskingReportingAgent:
                     "remediation_actions": len(report.remediation_actions),
                     "limitations": len(report.limitations),
                     "human_review_summary": report.human_review_summary,
+                    "previous_agent_context": previous_agent_context,
                 },
                 outcome=(
                     "LLM wording merged into final report."
@@ -133,8 +140,13 @@ class RemediationMaskingReportingAgent:
         )
         return masking_plan, masking_preview, report, debug
 
-    def _enhance_report(self, report: ComplianceReport, prompt_text: str | None = None) -> tuple[ComplianceReport, dict]:
-        payload = self._report_payload(report)
+    def _enhance_report(
+        self,
+        report: ComplianceReport,
+        prompt_text: str | None = None,
+        previous_agent_context: dict | None = None,
+    ) -> tuple[ComplianceReport, dict]:
+        payload = self._report_payload(report, previous_agent_context or {})
         response = self.llm_client.request_json(
             name="report_wording",
             system=(
@@ -178,8 +190,13 @@ class RemediationMaskingReportingAgent:
             response,
         )
 
-    def _report_payload(self, report: ComplianceReport) -> dict:
+    def _report_payload(
+        self,
+        report: ComplianceReport,
+        previous_agent_context: dict | None = None,
+    ) -> dict:
         return {
+            "previous_agent_context": previous_agent_context or {},
             "executive_summary": report.executive_summary,
             "key_risks": report.key_risks,
             "remediation_actions": report.remediation_actions,
