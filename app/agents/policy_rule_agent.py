@@ -18,7 +18,7 @@ from app.services.policy_loader import load_policy_pack, load_policy_source, val
 from app.services.prompt_loader import load_prompt, prompt_metadata
 
 
-PROMPT_VERSION = "policy_rule_agent_v1.0"
+PROMPT_VERSION = "policy_rule_agent_v2.0"
 
 
 class PolicyRuleEngineeringAgent:
@@ -44,6 +44,18 @@ class PolicyRuleEngineeringAgent:
         llm_elapsed_ms = None
         llm_response: dict | None = None
         policy_deadline_seconds = int(os.getenv("PDDB_POLICY_LLM_TIMEOUT_SECONDS", "75"))
+        policy_source_payload = {
+            "policy": {
+                "policy_id": fallback_policy.policy_id,
+                "policy_name": fallback_policy.policy_name,
+                "policy_version": fallback_policy.policy_version,
+                "source_ref": f"app/config/policies/sources/{policy_id}.md",
+            },
+            "allowed_categories": [category.name for category in fallback_policy.data_categories],
+            "allowed_detector_types": ["regex", "keyword", "data_type", "context"],
+            "max_detection_rules": 12,
+            "policy_source": self._compact_source(source_text),
+        }
         generation_mode = "approved_default_pack"
         validation_errors: list[str] = []
         normalization_notes: list[str] = []
@@ -156,12 +168,7 @@ class PolicyRuleEngineeringAgent:
                 response = self.llm_client.request_json(
                     name="policy_rule_pack_generation",
                     system=prompt_text,
-                    payload={
-                        "allowed_categories": [category.name for category in fallback_policy.data_categories],
-                        "allowed_detector_types": ["regex", "keyword", "data_type", "context"],
-                        "max_detection_rules": 12,
-                        "policy_source": self._compact_source(source_text),
-                    },
+                    payload=policy_source_payload,
                     json_schema=self._generation_schema(),
                     max_tokens=2400,
                     timeout_seconds=policy_deadline_seconds,
@@ -255,6 +262,7 @@ class PolicyRuleEngineeringAgent:
                 "rule_inventory": rule_inventory,
                 "validation_errors": validation_errors,
                 "normalization_notes": normalization_notes,
+                "llm_payload_preview": policy_source_payload,
                 "llm_error": llm_error,
                 "llm_response": llm_response,
             },
@@ -265,6 +273,9 @@ class PolicyRuleEngineeringAgent:
                 payload_summary={
                     "policy_id": policy_id,
                     "policy_source_chars": len(source_text),
+                    "policy_source_excerpt": policy_source_payload["policy_source"],
+                    "allowed_categories": policy_source_payload["allowed_categories"],
+                    "allowed_detector_types": policy_source_payload["allowed_detector_types"],
                     "fallback_reference_categories": len(fallback_policy.data_categories),
                     "fallback_reference_rules": len(fallback_policy.detection_rules),
                 },

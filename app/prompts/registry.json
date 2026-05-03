@@ -1,70 +1,105 @@
 {
   "policy_rule_agent": {
-    "active": "policy_rule_agent_v1.0",
+    "active": "policy_rule_agent_v2.0",
     "versions": {
+      "policy_rule_agent_v2.0": {
+        "file": "policy_rule_agent_v2.md",
+        "status": "active",
+        "change_summary": "Adds role clarity, active-policy payload grounding, context handoff expectations, and JSON response example."
+      },
       "policy_rule_agent_v1.0": {
         "file": "policy_rule_agent_v1.md",
-        "status": "active",
+        "status": "superseded",
         "change_summary": "Initial policy extraction prompt."
       }
     }
   },
   "classification_agent": {
-    "active": "classification_agent_v1.0",
+    "active": "classification_agent_v2.0",
     "versions": {
+      "classification_agent_v2.0": {
+        "file": "classification_agent_v2.md",
+        "status": "active",
+        "change_summary": "Adds expert role, explicit policy handoff usage, stronger context rules, and JSON response example."
+      },
       "classification_agent_v1.0": {
         "file": "classification_agent_v1.md",
-        "status": "active",
+        "status": "superseded",
         "change_summary": "Initial personal data classification prompt."
       }
     }
   },
   "database_discovery_agent": {
-    "active": "database_discovery_agent_v1.0",
+    "active": "database_discovery_agent_v2.0",
     "versions": {
+      "database_discovery_agent_v2.0": {
+        "file": "database_discovery_agent_v2.md",
+        "status": "active",
+        "change_summary": "Adds profiler role, active policy handoff usage, compact JSON contract, and response example."
+      },
       "database_discovery_agent_v1.0": {
         "file": "database_discovery_agent_v1.md",
-        "status": "active",
+        "status": "superseded",
         "change_summary": "Initial schema discovery prompt for read-only database profiling."
       }
     }
   },
   "classification_critic_agent": {
-    "active": "classification_critic_agent_v1.0",
+    "active": "classification_critic_agent_v2.0",
     "versions": {
+      "classification_critic_agent_v2.0": {
+        "file": "classification_critic_agent_v2.md",
+        "status": "active",
+        "change_summary": "Adds QA role, policy handoff grounding, false-positive guidance, and JSON response example."
+      },
       "classification_critic_agent_v1.0": {
         "file": "classification_critic_agent_v1.md",
-        "status": "active",
+        "status": "superseded",
         "change_summary": "Initial critic prompt for classification validation and review routing."
       }
     }
   },
   "classification_repair_agent": {
-    "active": "classification_repair_agent_v1.0",
+    "active": "classification_repair_agent_v2.0",
     "versions": {
+      "classification_repair_agent_v2.0": {
+        "file": "classification_repair_agent_v2.md",
+        "status": "active",
+        "change_summary": "Adds repair role, evidence-preservation rule, ambiguity behavior, and JSON response example."
+      },
       "classification_repair_agent_v1.0": {
         "file": "classification_repair_agent_v1.md",
-        "status": "active",
+        "status": "superseded",
         "change_summary": "Initial repair prompt for invalid classification rows."
       }
     }
   },
   "compliance_scoring_agent": {
-    "active": "compliance_scoring_agent_v1.0",
+    "active": "compliance_scoring_agent_v2.0",
     "versions": {
+      "compliance_scoring_agent_v2.0": {
+        "file": "compliance_scoring_agent_v2.md",
+        "status": "active",
+        "change_summary": "Adds scoring analyst role, active-policy grounding, score explanation rules, and JSON response example."
+      },
       "compliance_scoring_agent_v1.0": {
         "file": "compliance_scoring_agent_v1.md",
-        "status": "active",
+        "status": "superseded",
         "change_summary": "Initial compliance scoring explanation prompt."
       }
     }
   },
   "remediation_reporting_agent": {
-    "active": "remediation_reporting_agent_v1.0",
+    "active": "remediation_reporting_agent_v2.0",
     "versions": {
+      "remediation_reporting_agent_v2.0": {
+        "file": "remediation_reporting_agent_v2.md",
+        "status": "active",
+        "change_summary": "Adds reporting role, preservation constraints, actionable remediation guidance, and JSON response example."
+      },
       "remediation_reporting_agent_v1.0": {
         "file": "remediation_reporting_agent_v1.md",
-        "status": "active",
+        "status": "superseded",
         "change_summary": "Initial remediation and report wording prompt."
       }
     }

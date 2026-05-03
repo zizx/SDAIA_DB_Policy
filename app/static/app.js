@@ -445,7 +445,7 @@ async function replayClassification() {
   try {
     const replay = await postJson(`/scans/${state.scanId}/replay`, {
       from_step: "classification",
-      prompt_version: "classification_agent_v1.0",
+      prompt_version: "classification_agent_v2.0",
     });
     await refreshScan();
     renderComparison(replay.comparison);
@@ -813,6 +813,7 @@ function renderSelectedAgentDetail(events, debugByName) {
     ${renderSignalApplicationPreview(event, debug)}
     ${renderLlmNormalizationPreview(event, debug)}
     ${renderPromptPreview(event, debug)}
+    ${renderLlmPayloadPreview(event, debug)}
     ${renderLlmResponsePreview(event, debug)}
     <h4>Agent Role</h4>
     <div class="agent-value-grid">
@@ -933,6 +934,24 @@ function renderLlmResponsePreview(event, debug) {
         <small>${escapeHtml(status)}</small>
       </div>
       ${response.available ? `<pre class="prompt-block scrollbox" data-scroll-key="${escapeHtml(`${event.name}:response`)}" tabindex="0">${escapeHtml(JSON.stringify(response.value, null, 2))}</pre>` : `<p class="muted-text">${escapeHtml(status)}</p>`}
+    </section>
+  `;
+}
+
+function renderLlmPayloadPreview(event, debug) {
+  const output = debug?.output || {};
+  const payload = output.llm_payload_preview || output.llm_payload_previews;
+  if (!payload) {
+    return "";
+  }
+  return `
+    <h4>LLM Context Sent</h4>
+    <section class="prompt-preview">
+      <div class="prompt-preview-heading">
+        <span>Prompt user payload preview</span>
+        <small>Policy handoff, prior agent output, profiles, findings, or report context sent with the system prompt</small>
+      </div>
+      <pre class="prompt-block scrollbox" data-scroll-key="${escapeHtml(`${event.name}:payload`)}" tabindex="0">${escapeHtml(JSON.stringify(payload, null, 2))}</pre>
     </section>
   `;
 }
@@ -1067,13 +1086,13 @@ function promptVersionForAgent(agentName, debug) {
     return debug.prompt_version;
   }
   const versions = {
-    "Policy Rule Engineering Agent": "policy_rule_agent_v1.0",
-    "Database Discovery Agent": "database_discovery_agent_v1.0",
-    "Personal Data Classification Agent": "classification_agent_v1.0",
-    "Classification Critic Agent": "classification_critic_agent_v1.0",
-    "Classification Repair Agent": "classification_repair_agent_v1.0",
-    "Compliance & Risk Scoring Agent": "compliance_scoring_agent_v1.0",
-    "Remediation & Masking Agent": "remediation_reporting_agent_v1.0",
+    "Policy Rule Engineering Agent": "policy_rule_agent_v2.0",
+    "Database Discovery Agent": "database_discovery_agent_v2.0",
+    "Personal Data Classification Agent": "classification_agent_v2.0",
+    "Classification Critic Agent": "classification_critic_agent_v2.0",
+    "Classification Repair Agent": "classification_repair_agent_v2.0",
+    "Compliance & Risk Scoring Agent": "compliance_scoring_agent_v2.0",
+    "Remediation & Masking Agent": "remediation_reporting_agent_v2.0",
   };
   return versions[agentName] || "";
 }
@@ -1550,7 +1569,7 @@ async function replayScoring() {
   try {
     const replay = await postJson(`/scans/${state.scanId}/replay`, {
       from_step: "compliance",
-      prompt_version: "compliance_scoring_agent_v1.0",
+      prompt_version: "compliance_scoring_agent_v2.0",
     });
     await refreshScan();
     renderComparison(replay.comparison);

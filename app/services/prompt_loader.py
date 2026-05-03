@@ -9,9 +9,19 @@ REGISTRY_PATH = PROMPT_DIR / "registry.json"
 
 
 PROMPT_FILES = {
+    "policy_rule_agent_v2.0": "policy_rule_agent_v2.md",
     "policy_rule_agent_v1.0": "policy_rule_agent_v1.md",
+    "database_discovery_agent_v2.0": "database_discovery_agent_v2.md",
+    "database_discovery_agent_v1.0": "database_discovery_agent_v1.md",
+    "classification_agent_v2.0": "classification_agent_v2.md",
     "classification_agent_v1.0": "classification_agent_v1.md",
+    "classification_critic_agent_v2.0": "classification_critic_agent_v2.md",
+    "classification_critic_agent_v1.0": "classification_critic_agent_v1.md",
+    "classification_repair_agent_v2.0": "classification_repair_agent_v2.md",
+    "classification_repair_agent_v1.0": "classification_repair_agent_v1.md",
+    "compliance_scoring_agent_v2.0": "compliance_scoring_agent_v2.md",
     "compliance_scoring_agent_v1.0": "compliance_scoring_agent_v1.md",
+    "remediation_reporting_agent_v2.0": "remediation_reporting_agent_v2.md",
     "remediation_reporting_agent_v1.0": "remediation_reporting_agent_v1.md",
 }
 

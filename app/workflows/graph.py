@@ -26,6 +26,7 @@ from app.services.artifact_writer import artifact_writer
 from app.services.db_adapters import DatabaseAdapterRegistry
 from app.services.model_factory import create_langchain_agent
 from app.services.agent_trace import assessment, elapsed_ms, llm_conversation, llm_metrics, start_timer
+from app.services.agent_context import policy_handoff
 from app.services.llm_client import LLMClient, LLMUnavailable
 from app.services.prompt_loader import active_prompt_version, load_prompt
 from app.services.schema_profiler import DatabaseProfiler
@@ -96,13 +97,13 @@ class ComplianceWorkflow:
         if request.purpose not in SUPPORTED_PURPOSES:
             raise ValueError(f"Unsupported purpose: {request.purpose}")
         prompt_versions = {
-            "policy_rule_agent": active_prompt_version("policy_rule_agent", "policy_rule_agent_v1.0"),
-            "database_discovery_agent": active_prompt_version("database_discovery_agent", "database_discovery_agent_v1.0"),
-            "classification_agent": active_prompt_version("classification_agent", "classification_agent_v1.0"),
-            "classification_critic_agent": active_prompt_version("classification_critic_agent", "classification_critic_agent_v1.0"),
-            "classification_repair_agent": active_prompt_version("classification_repair_agent", "classification_repair_agent_v1.0"),
-            "compliance_scoring_agent": active_prompt_version("compliance_scoring_agent", "compliance_scoring_agent_v1.0"),
-            "remediation_reporting_agent": active_prompt_version("remediation_reporting_agent", "remediation_reporting_agent_v1.0"),
+            "policy_rule_agent": active_prompt_version("policy_rule_agent", "policy_rule_agent_v2.0"),
+            "database_discovery_agent": active_prompt_version("database_discovery_agent", "database_discovery_agent_v2.0"),
+            "classification_agent": active_prompt_version("classification_agent", "classification_agent_v2.0"),
+            "classification_critic_agent": active_prompt_version("classification_critic_agent", "classification_critic_agent_v2.0"),
+            "classification_repair_agent": active_prompt_version("classification_repair_agent", "classification_repair_agent_v2.0"),
+            "compliance_scoring_agent": active_prompt_version("compliance_scoring_agent", "compliance_scoring_agent_v2.0"),
+            "remediation_reporting_agent": active_prompt_version("remediation_reporting_agent", "remediation_reporting_agent_v2.0"),
         }
         return ScanState(
             scan_id=str(uuid4()),
@@ -357,15 +358,33 @@ class ComplianceWorkflow:
             state.policy_rule_pack,
             profiles,
         )
-        prompt_version = state.prompt_versions.get("database_discovery_agent", "database_discovery_agent_v1.0")
+        prompt_version = state.prompt_versions.get("database_discovery_agent", "database_discovery_agent_v2.0")
         prompt_text = load_prompt(prompt_version) or ""
         llm_attempted = False
         llm_elapsed_ms = None
         llm_error = None
         llm_response = None
         fallback_used = False
+        discovery_retry_count = 0
+        rejected_llm_outputs: list[dict] = []
         discovery_interpretation = self._local_discovery_interpretation(profiles, tables, signal_count)
         discovery_deadline_seconds = int(os.getenv("PDDB_DISCOVERY_LLM_TIMEOUT_SECONDS", "60"))
+        discovery_payload = {
+            "database": state.scan_config.get("database"),
+            "privacy_mode": state.privacy_mode.value,
+            "sample_size": state.scan_config.get("sample_size"),
+            "tables": tables,
+            "column_count": len(profiles),
+            "signal_count": signal_count,
+            "policy_handoff": policy_handoff(state.policy_rule_pack, detection_limit=12, risk_limit=8),
+            "profile_samples": self._discovery_profile_samples(profiles),
+            "response_contract": {
+                "discovery_summary": "one sentence, <= 220 characters",
+                "classification_handoff": "3-6 short strings, each <= 160 characters",
+                "risk_focus_tables": "table names only, max 8",
+                "evidence_gaps": "0-5 short strings",
+            },
+        }
         if self.llm_client.available and state.privacy_mode.value != "local_only":
             llm_attempted = True
             timer = start_timer()
@@ -377,50 +396,51 @@ class ComplianceWorkflow:
                         + "\n"
                         "Interpret the already-collected database discovery evidence for the next agent. "
                         "Do not invent tables, columns, values, relationships, or SQL behavior. "
-                        "Return JSON only."
+                        "Return one compact JSON object only. Do not include full policy rules or full table lists."
                     ),
-                    payload={
-                        "database": state.scan_config.get("database"),
-                        "privacy_mode": state.privacy_mode.value,
-                        "sample_size": state.scan_config.get("sample_size"),
-                        "tables": tables,
-                        "column_count": len(profiles),
-                        "signal_count": signal_count,
-                        "policy_categories": [category.name for category in state.policy_rule_pack.data_categories],
-                        "profile_samples": self._discovery_profile_samples(profiles),
-                    },
-                    json_schema={
-                        "type": "object",
-                        "properties": {
-                            "discovery_summary": {"type": "string"},
-                            "classification_handoff": {"type": "array", "items": {"type": "string"}},
-                            "risk_focus_tables": {"type": "array", "items": {"type": "string"}},
-                            "evidence_gaps": {"type": "array", "items": {"type": "string"}},
-                        },
-                        "required": ["discovery_summary", "classification_handoff", "risk_focus_tables", "evidence_gaps"],
-                        "additionalProperties": False,
-                    },
-                    max_tokens=900,
+                    payload=discovery_payload,
+                    json_schema=self._discovery_response_schema(),
+                    max_tokens=1200,
                     timeout_seconds=discovery_deadline_seconds,
                 )
                 llm_response = response
-                discovery_interpretation = {
-                    "discovery_summary": str(response.get("discovery_summary", discovery_interpretation["discovery_summary"])),
-                    "classification_handoff": [
-                        str(item) for item in response.get("classification_handoff", discovery_interpretation["classification_handoff"])[:8]
-                    ],
-                    "risk_focus_tables": [
-                        str(item) for item in response.get("risk_focus_tables", discovery_interpretation["risk_focus_tables"])[:8]
-                    ],
-                    "evidence_gaps": [
-                        str(item) for item in response.get("evidence_gaps", discovery_interpretation["evidence_gaps"])[:8]
-                    ],
-                }
+                discovery_interpretation = self._compact_discovery_response(response, discovery_interpretation)
                 llm_elapsed_ms = elapsed_ms(timer)
-            except LLMUnavailable as exc:
-                llm_elapsed_ms = elapsed_ms(timer) if "timer" in locals() else None
-                llm_error = str(exc)
-                fallback_used = True
+            except LLMUnavailable as first_exc:
+                discovery_retry_count = 1
+                rejected_llm_outputs.append({"error": str(first_exc)})
+                retry_payload = {
+                    **discovery_payload,
+                    "previous_error": str(first_exc),
+                    "retry_instruction": (
+                        "Your previous output was not valid JSON. Return only the four required keys. "
+                        "Keep every value compact and do not add prose outside JSON."
+                    ),
+                }
+                try:
+                    response = self.llm_client.request_json(
+                        name="database_discovery_interpretation_retry",
+                        system=(
+                            prompt_text
+                            + "\nYour previous discovery response failed JSON parsing. "
+                            "Return exactly one compact JSON object with keys discovery_summary, "
+                            "classification_handoff, risk_focus_tables, and evidence_gaps. "
+                            "No Markdown. No extra text."
+                        ),
+                        payload=retry_payload,
+                        json_schema=self._discovery_response_schema(),
+                        max_tokens=900,
+                        timeout_seconds=discovery_deadline_seconds,
+                    )
+                    llm_response = response
+                    discovery_interpretation = self._compact_discovery_response(response, discovery_interpretation)
+                    discovery_payload = {"initial": discovery_payload, "retry": retry_payload}
+                    llm_elapsed_ms = elapsed_ms(timer)
+                except LLMUnavailable as exc:
+                    llm_elapsed_ms = elapsed_ms(timer) if "timer" in locals() else None
+                    llm_error = str(exc)
+                    rejected_llm_outputs.append({"error": str(exc)})
+                    fallback_used = True
         self._record_tool(
             state,
             event.name,
@@ -461,6 +481,9 @@ class ComplianceWorkflow:
                     "deterministic_signals": signal_count,
                     "deterministic_signal_summary": signal_summary,
                     "discovery_interpretation": discovery_interpretation,
+                    "llm_payload_preview": discovery_payload,
+                    "rejected_llm_outputs": rejected_llm_outputs,
+                    "discovery_retry_count": discovery_retry_count,
                     "llm_error": llm_error,
                     "llm_response": llm_response,
                 },
@@ -473,7 +496,9 @@ class ComplianceWorkflow:
                         "column_profiles": len(profiles),
                         "deterministic_signals": signal_count,
                         "profile_samples": min(len(profiles), 18),
+                        "policy_handoff": policy_handoff(state.policy_rule_pack, detection_limit=12, risk_limit=8),
                         "privacy_mode": state.privacy_mode.value,
+                        "retry_count": discovery_retry_count,
                     },
                     outcome=(
                         "LLM discovery interpretation produced the classification handoff."
@@ -498,6 +523,7 @@ class ComplianceWorkflow:
                         eligible_items=len(profiles),
                     ),
                     "tools_available": ["profile_database_schema_tool", "run_deterministic_signals_tool"],
+                    "discovery_retry_count": discovery_retry_count,
                 },
                 product_assessment=assessment(
                     attempted=llm_attempted,
@@ -506,6 +532,7 @@ class ComplianceWorkflow:
                     deterministic_quality="Safe DB profiling uses a read-only adapter, preserves schema/sample evidence, and never allows arbitrary SQL.",
                 ),
                 validation_status=ValidationStatus.PASSED,
+                retry_count=discovery_retry_count,
                 fallback_used=fallback_used,
                 error=llm_error,
             )
@@ -514,6 +541,64 @@ class ComplianceWorkflow:
         self._enforce_required_ai_agent_success(state, event, state.debug_records[-1])
         self._complete(event, f"Profiled {len(profiles)} columns through {adapter.adapter_id}")
         self._branch(state, event.name, BranchDecisionValue.VALID, "Personal Data Classification Agent", "Database discovery completed.")
+
+    def _discovery_response_schema(self) -> dict:
+        return {
+            "type": "object",
+            "properties": {
+                "discovery_summary": {"type": "string", "maxLength": 260},
+                "classification_handoff": {
+                    "type": "array",
+                    "items": {"type": "string", "maxLength": 180},
+                    "maxItems": 6,
+                },
+                "risk_focus_tables": {
+                    "type": "array",
+                    "items": {"type": "string", "maxLength": 80},
+                    "maxItems": 8,
+                },
+                "evidence_gaps": {
+                    "type": "array",
+                    "items": {"type": "string", "maxLength": 180},
+                    "maxItems": 5,
+                },
+            },
+            "required": ["discovery_summary", "classification_handoff", "risk_focus_tables", "evidence_gaps"],
+            "additionalProperties": False,
+        }
+
+    def _compact_discovery_response(
+        self,
+        response: dict,
+        fallback: dict[str, list[str] | str],
+    ) -> dict[str, list[str] | str]:
+        def string_list(value: object, fallback_value: object, *, limit: int, max_length: int) -> list[str]:
+            items = value if isinstance(value, list) else fallback_value
+            if not isinstance(items, list):
+                return []
+            return [str(item)[:max_length] for item in items[:limit]]
+
+        return {
+            "discovery_summary": str(response.get("discovery_summary", fallback["discovery_summary"]))[:260],
+            "classification_handoff": string_list(
+                response.get("classification_handoff"),
+                fallback["classification_handoff"],
+                limit=6,
+                max_length=180,
+            ),
+            "risk_focus_tables": string_list(
+                response.get("risk_focus_tables"),
+                fallback["risk_focus_tables"],
+                limit=8,
+                max_length=80,
+            ),
+            "evidence_gaps": string_list(
+                response.get("evidence_gaps"),
+                fallback["evidence_gaps"],
+                limit=5,
+                max_length=180,
+            ),
+        }
 
     def _deterministic_signal_summary(self, policy, profiles: list) -> dict:
         regex_rules = [
@@ -718,7 +803,7 @@ class ComplianceWorkflow:
         debug = DebugRecord(
             scan_id=state.scan_id,
             agent_name=event.name,
-            prompt_version=state.prompt_versions.get("classification_repair_agent", "classification_repair_agent_v1.0"),
+            prompt_version=state.prompt_versions.get("classification_repair_agent", "classification_repair_agent_v2.0"),
             model="classification-repair-agent-v1",
             input_summary={"profiles": len(state.column_profiles)},
             output={"classifications": len(state.classification_results), "repair_strategy": "fill_missing_unknown"},
@@ -740,7 +825,7 @@ class ComplianceWorkflow:
         allowed_review_identifiers = sorted(known_classifications)
         required_review_identifiers = [result.identifier for result in review_candidates]
         critic_items = self._critic_classification_summaries(state.classification_results)
-        prompt_version = state.prompt_versions.get("classification_critic_agent", "classification_critic_agent_v1.0")
+        prompt_version = state.prompt_versions.get("classification_critic_agent", "classification_critic_agent_v2.0")
         prompt_text = load_prompt(prompt_version) or ""
         llm_attempted = False
         llm_elapsed_ms = None
@@ -756,12 +841,13 @@ class ComplianceWorkflow:
                     name="classification_critic",
                     system=(
                         prompt_text
-                        + "\nReview classification quality for a Saudi PDPL database scan. "
+                        + "\nReview classification quality for the active privacy-policy database scan. "
                         "Return JSON only. You may add review items, but you must not remove "
                         "items that fail confidence, unknown-category, or validation guardrails."
                     ),
                     payload={
                         "policy": state.policy_rule_pack.policy_name if state.policy_rule_pack else "unknown",
+                        "policy_handoff": policy_handoff(state.policy_rule_pack) if state.policy_rule_pack else {},
                         "purpose": state.purpose,
                         "classification_summary": dict(Counter(result.category.value for result in state.classification_results)),
                         "allowed_review_identifiers": allowed_review_identifiers,
@@ -807,6 +893,7 @@ class ComplianceWorkflow:
                         payload={
                             "validation_error": str(validation_exc),
                             "previous_invalid_response": rejected_llm_outputs[-1]["response"],
+                            "policy_handoff": policy_handoff(state.policy_rule_pack) if state.policy_rule_pack else {},
                             "allowed_review_identifiers": allowed_review_identifiers,
                             "required_review_identifiers": required_review_identifiers,
                             "classification_items": critic_items,
@@ -840,6 +927,12 @@ class ComplianceWorkflow:
                 "decision": event.critic_result,
                 "review_items": len(review_candidates),
                 "columns": [result.identifier for result in review_candidates[:20]],
+                "llm_payload_preview": {
+                    "policy_handoff": policy_handoff(state.policy_rule_pack) if state.policy_rule_pack else {},
+                    "allowed_review_identifiers": allowed_review_identifiers,
+                    "required_review_identifiers": required_review_identifiers,
+                    "classification_items": critic_items,
+                },
                 "llm_error": llm_error,
                 "llm_output": llm_output,
             },
@@ -852,6 +945,7 @@ class ComplianceWorkflow:
                     "guardrail_review_candidates": len(review_candidates),
                     "allowed_review_identifiers": len(allowed_review_identifiers),
                     "classification_items": len(critic_items),
+                    "policy_handoff": policy_handoff(state.policy_rule_pack) if state.policy_rule_pack else {},
                     "review_policy": "requires_human_review flag or unknown category",
                     "category_counts": dict(Counter(result.category.value for result in state.classification_results)),
                 },

@@ -14,11 +14,12 @@ from app.services.agent_trace import (
     llm_metrics,
     start_timer,
 )
+from app.services.agent_context import classification_handoff, classification_summary, finding_handoff, policy_handoff
 from app.services.llm_client import LLMClient, LLMUnavailable
 from app.services.prompt_loader import load_prompt, prompt_metadata
 
 
-PROMPT_VERSION = "compliance_scoring_agent_v1.0"
+PROMPT_VERSION = "compliance_scoring_agent_v2.0"
 
 
 class ComplianceRiskScoringAgent:
@@ -154,6 +155,13 @@ class ComplianceRiskScoringAgent:
             output={
                 "findings": len(findings),
                 "overall_score": scores.overall_score,
+                "llm_payload_preview": self._scoring_payload(
+                    classifications,
+                    findings,
+                    scores,
+                    policy,
+                    purpose,
+                ),
                 "llm_error": llm_error,
                 "llm_response": llm_response,
             },
@@ -166,7 +174,8 @@ class ComplianceRiskScoringAgent:
                     "overall_score": scores.overall_score,
                     "principle_scores": scores.principle_scores,
                     "finding_samples": min(len(findings), 12),
-                    "classification_categories": dict(Counter(result.category.value for result in classifications)),
+                    "policy_handoff": policy_handoff(policy),
+                    "classification_categories": classification_summary(classifications),
                 },
                 outcome=(
                     "LLM explanations merged into scorecard."
@@ -234,7 +243,7 @@ class ComplianceRiskScoringAgent:
             ),
             "column_score_method": (
                 f"{column_count} column scores start at 100. Each personal-data column subtracts "
-                "the active PDPL risk-rule impact for the selected processing purpose; non-personal "
+                "the active policy risk-rule impact for the selected processing purpose; non-personal "
                 "columns are scored at 95 because they still require business confirmation."
             ),
             "principle_score_method": (
@@ -278,6 +287,7 @@ class ComplianceRiskScoringAgent:
         purpose: str,
         prompt_text: str | None = None,
     ) -> tuple[RiskScores, dict]:
+        payload = self._scoring_payload(classifications, findings, scores, policy, purpose)
         response = self.llm_client.request_json(
             name="risk_explanations",
             system=(
@@ -286,14 +296,7 @@ class ComplianceRiskScoringAgent:
                 "You explain compliance risk scores for a database privacy assessment. "
                 "Do not change numeric scores. Return concise JSON explanations only."
             ),
-            payload={
-                "policy": policy.policy_name,
-                "purpose": purpose,
-                "overall_score": scores.overall_score,
-                "principle_scores": scores.principle_scores,
-                "classification_summary": Counter(result.category.value for result in classifications),
-                "finding_samples": [finding.model_dump(mode="json") for finding in findings[:12]],
-            },
+            payload=payload,
             json_schema={
                 "type": "object",
                 "properties": {
@@ -314,3 +317,22 @@ class ComplianceRiskScoringAgent:
         for key in locked_keys:
             explanations[key] = scores.explanations[key]
         return scores.model_copy(update={"explanations": explanations}), response
+
+    def _scoring_payload(
+        self,
+        classifications: list[ClassificationResult],
+        findings: list[ComplianceFinding],
+        scores: RiskScores,
+        policy: PolicyRulePack,
+        purpose: str,
+    ) -> dict:
+        return {
+            "policy_handoff": policy_handoff(policy),
+            "purpose": purpose,
+            "overall_score": scores.overall_score,
+            "principle_scores": scores.principle_scores,
+            "score_explanations": scores.explanations,
+            "classification_summary": classification_summary(classifications),
+            "classification_samples": classification_handoff(classifications, limit=24),
+            "finding_samples": finding_handoff(findings, limit=12),
+        }

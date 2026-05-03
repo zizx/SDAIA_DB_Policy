@@ -20,7 +20,7 @@ from app.services.prompt_loader import load_prompt, prompt_metadata
 from app.services.report_renderer import ReportRenderer
 
 
-PROMPT_VERSION = "remediation_reporting_agent_v1.0"
+PROMPT_VERSION = "remediation_reporting_agent_v2.0"
 
 
 class RemediationMaskingReportingAgent:
@@ -90,6 +90,7 @@ class RemediationMaskingReportingAgent:
             output={
                 "masking_plan_items": len(masking_plan),
                 "report_overall_score": report.risk_scores.get("overall_score"),
+                "llm_payload_preview": self._report_payload(report),
                 "llm_error": llm_error,
                 "llm_response": llm_response,
             },
@@ -102,6 +103,7 @@ class RemediationMaskingReportingAgent:
                     "key_risks": len(report.key_risks),
                     "remediation_actions": len(report.remediation_actions),
                     "limitations": len(report.limitations),
+                    "human_review_summary": report.human_review_summary,
                 },
                 outcome=(
                     "LLM wording merged into final report."
@@ -132,6 +134,7 @@ class RemediationMaskingReportingAgent:
         return masking_plan, masking_preview, report, debug
 
     def _enhance_report(self, report: ComplianceReport, prompt_text: str | None = None) -> tuple[ComplianceReport, dict]:
+        payload = self._report_payload(report)
         response = self.llm_client.request_json(
             name="report_wording",
             system=(
@@ -142,14 +145,7 @@ class RemediationMaskingReportingAgent:
                 "Preserve human-review warnings and LLM fallback warnings. "
                 "Return concise JSON fields only."
             ),
-            payload={
-                "executive_summary": report.executive_summary,
-                "key_risks": report.key_risks,
-                "remediation_actions": report.remediation_actions,
-                "limitations": report.limitations,
-                "human_review_summary": report.human_review_summary,
-                "llm_warnings": report.llm_warnings,
-            },
+            payload=payload,
             json_schema={
                 "type": "object",
                 "properties": {
@@ -181,3 +177,15 @@ class RemediationMaskingReportingAgent:
             ),
             response,
         )
+
+    def _report_payload(self, report: ComplianceReport) -> dict:
+        return {
+            "executive_summary": report.executive_summary,
+            "key_risks": report.key_risks,
+            "remediation_actions": report.remediation_actions,
+            "limitations": report.limitations,
+            "human_review_summary": report.human_review_summary,
+            "llm_warnings": report.llm_warnings,
+            "risk_scores": report.risk_scores,
+            "classification_summary": report.classification_summary,
+        }

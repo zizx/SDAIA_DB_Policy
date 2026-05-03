@@ -20,10 +20,11 @@ from app.services.agent_trace import (
     llm_metrics,
     start_timer,
 )
+from app.services.agent_context import policy_handoff, profile_handoff
 from app.services.prompt_loader import load_prompt, prompt_metadata
 
 
-PROMPT_VERSION = "classification_agent_v1.0"
+PROMPT_VERSION = "classification_agent_v2.0"
 
 
 EXPECTED_CLASSIFICATIONS: dict[tuple[str, str], ClassificationCategory] = {
@@ -184,6 +185,7 @@ class PersonalDataClassificationAgent:
                                 "batch": batch_number,
                                 "profiles": len(batch_profiles),
                                 "attempts": attempts,
+                                "payload_preview": self._classification_payload(batch_profiles, policy),
                                 "response": response,
                             }
                         )
@@ -252,6 +254,12 @@ class PersonalDataClassificationAgent:
                 "llm_normalization_notes": llm_normalization_notes,
                 "llm_retry_count": llm_retry_count,
                 "llm_failed_batches": llm_failed_batches,
+                "policy_handoff": policy_handoff(policy),
+                "llm_payload_preview": {
+                    "policy_handoff": policy_handoff(policy),
+                    "selected_profile_count": len(selected_profiles),
+                    "selected_profiles": profile_handoff(selected_profiles[:16]),
+                },
                 "llm_selected_profiles": [profile.identifier for profile in selected_profiles],
                 "llm_skipped_review_profiles": max(0, llm_review_count - llm_submitted_count),
             },
@@ -266,7 +274,7 @@ class PersonalDataClassificationAgent:
                     "submitted_batches": llm_batch_count,
                     "batch_size": configured_llm_batch_size,
                     "sample_values_per_profile": 3,
-                    "policy": policy.policy_name,
+                    "policy_handoff": policy_handoff(policy),
                 },
                 outcome=(
                     "LLM classifications merged into baseline."
@@ -648,34 +656,14 @@ class PersonalDataClassificationAgent:
         policy: PolicyRulePack,
         prompt_text: str | None = None,
     ) -> dict:
-        payload = {
-            "policy": {
-                "policy_name": policy.policy_name,
-                "data_categories": [category.model_dump(mode="json") for category in policy.data_categories],
-            },
-            "allowed_categories": [category.value for category in ClassificationCategory],
-            "allowed_sensitivities": [sensitivity.value for sensitivity in Sensitivity],
-            "column_profiles": [
-                {
-                    "table": profile.table,
-                    "column": profile.column,
-                    "data_type": profile.data_type,
-                    "is_primary_key": profile.is_primary_key,
-                    "is_foreign_key": profile.is_foreign_key,
-                    "referenced_table": profile.referenced_table,
-                    "row_count": profile.row_count,
-                    "sample_values": [str(value) for value in profile.sample_values[:3]],
-                    "deterministic_signals": profile.deterministic_signals,
-                }
-                for profile in review_profiles
-            ],
-        }
+        payload = self._classification_payload(review_profiles, policy)
         return self.llm_client.request_json(
             name="classification_batch",
             system=(
                 (prompt_text if prompt_text is not None else (load_prompt(PROMPT_VERSION) or ""))
                 + "\n"
                 "You classify relational database column profiles for policy-aligned privacy review. "
+                "Use the policy_handoff from the Policy Rule Engineering Agent as binding context. "
                 "Only use provided table and column names. Return JSON with a 'classifications' array. "
                 "Do not invent columns. Mark low-confidence cases for human review."
             ),
@@ -717,6 +705,18 @@ class PersonalDataClassificationAgent:
                 "additionalProperties": False,
             },
         )
+
+    def _classification_payload(
+        self,
+        review_profiles: list[ColumnProfile],
+        policy: PolicyRulePack,
+    ) -> dict:
+        return {
+            "policy_handoff": policy_handoff(policy),
+            "allowed_categories": [category.value for category in ClassificationCategory],
+            "allowed_sensitivities": [sensitivity.value for sensitivity in Sensitivity],
+            "column_profiles": profile_handoff(review_profiles),
+        }
 
     def _merge_llm_classification_response(
         self,

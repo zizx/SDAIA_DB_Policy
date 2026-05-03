@@ -1,16 +1,21 @@
 from pathlib import Path
+from types import SimpleNamespace
 
 from app.schemas.classification import ClassificationCategory, ClassificationResult
 from app.schemas.column_profile import ColumnProfile
 from app.schemas.common import Sensitivity
+from app.schemas.debug import WorkflowStatus
 from app.schemas.scan import ScanRequest
 from app.api.scans import _workflow_for_state
 from app.services.artifact_writer import RunArtifactWriter
 from app.services.db_adapters import DatabaseAdapterRegistry
 from app.services.db_connector import config_for_database
+from app.services.llm_client import LLMUnavailable
 from app.services.masking_service import MaskingService
+from app.services.model_factory import AgentRuntimeInfo
 from app.services.policy_loader import load_policy_pack
 from app.services.prompt_loader import active_prompt_version, load_prompt_registry
+import app.workflows.graph as graph_module
 from app.workflows.graph import ComplianceWorkflow
 
 
@@ -66,7 +71,7 @@ def test_prompt_registry_loads_active_classification_prompt():
     registry = load_prompt_registry()
 
     assert "classification_agent" in registry
-    assert active_prompt_version("classification_agent", "fallback") == "classification_agent_v1.0"
+    assert active_prompt_version("classification_agent", "fallback") == "classification_agent_v2.0"
 
 
 def test_non_personal_masking_defaults_to_preserve():
@@ -121,3 +126,57 @@ def test_run_artifact_writer_creates_manifest(tmp_path: Path):
     assert (run_dir / "exports" / "report.md").exists()
     assert (run_dir / "exports" / "report.json").exists()
     assert (run_dir / "exports" / "masking-plan.json").exists()
+
+
+def test_discovery_agent_retries_invalid_json_without_fallback(monkeypatch):
+    class RetryDiscoveryLLM:
+        available = True
+        config = SimpleNamespace(provider="openrouter", model="fake-discovery", timeout_seconds=60)
+
+        def __init__(self):
+            self.names = []
+
+        def request_json(self, **kwargs):
+            self.names.append(kwargs["name"])
+            if kwargs["name"] == "database_discovery_interpretation":
+                raise LLMUnavailable("LLM returned non-JSON output")
+            return {
+                "discovery_summary": "Profiled demo schema and prepared a compact handoff.",
+                "classification_handoff": ["Classify signaled columns with active policy evidence."],
+                "risk_focus_tables": ["employees"],
+                "evidence_gaps": ["Storage controls are not visible from schema profiling."],
+            }
+
+    monkeypatch.setattr(
+        graph_module,
+        "create_langchain_agent",
+        lambda **_: (
+            object(),
+            AgentRuntimeInfo(
+                runtime="langchain_create_agent",
+                available=True,
+                model="fake-discovery",
+            ),
+        ),
+    )
+    llm = RetryDiscoveryLLM()
+    workflow = ComplianceWorkflow(llm_client=llm)
+    state = workflow.initialize(
+        ScanRequest(
+            database="demo_northwind",
+            demo_mode=True,
+            privacy_mode="external_llm_limited",
+            require_ai_agents=True,
+        )
+    )
+    state.policy_rule_pack = load_policy_pack()
+
+    workflow._run_database_discovery_node(state)
+
+    debug = next(record for record in state.debug_records if record.agent_name == "Database Discovery Agent")
+    event = next(item for item in state.agent_timeline if item.name == "Database Discovery Agent")
+    assert llm.names == ["database_discovery_interpretation", "database_discovery_interpretation_retry"]
+    assert debug.retry_count == 1
+    assert debug.fallback_used is False
+    assert debug.error is None
+    assert event.status == WorkflowStatus.COMPLETED
