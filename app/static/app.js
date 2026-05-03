@@ -111,6 +111,9 @@ els.databaseSelect.addEventListener("change", () => checkDatabaseSelection());
 if (els.llmModelSelect) {
   els.llmModelSelect.addEventListener("change", () => checkAiStatus());
 }
+if (els.privacyModeSelect) {
+  els.privacyModeSelect.addEventListener("change", () => checkAiStatus());
+}
 els.scoreHelpButton.addEventListener("click", () => {
   els.scoreExplainer.classList.toggle("show");
 });
@@ -260,10 +263,11 @@ async function checkDatabaseSelection() {
   notice.className = "db-notice show warn";
   notice.textContent = "Checking PostgreSQL connection...";
   try {
-    const status = await getJson("/database/postgres/status");
+    const database = els.databaseSelect.value || "northwind";
+    const status = await getJson(`/database/postgres/status?database=${encodeURIComponent(database)}`);
     if (status.connection_ok) {
       notice.className = "db-notice show ok";
-      notice.textContent = `PostgreSQL is reachable: ${status.configured.database} on ${status.configured.host}:${status.configured.port}.`;
+      notice.textContent = `PostgreSQL is reachable for ${status.database_adapter}: ${status.configured.database} on ${status.configured.host}:${status.configured.port}.`;
       return;
     }
     notice.className = "db-notice show warn";
@@ -279,6 +283,11 @@ async function checkAiStatus() {
   try {
     const status = await getJson("/ai/status");
     const selectedModel = els.llmModelSelect?.value || status.model;
+    if (els.privacyModeSelect?.value === "local_only") {
+      notice.className = "db-notice show warn";
+      notice.textContent = "Local Only disables external LLM calls, so required AI-agent demo scans will be rejected. Choose External LLM Limited or External LLM Redacted to run the multi-agent workflow.";
+      return;
+    }
     if (status.available) {
       notice.className = "db-notice show ok";
       notice.textContent = `AI agent mode is enabled with ${status.provider}. Next scan model: ${selectedModel}. Default .env model: ${status.model}. Deadline: ${status.timeout_seconds}s per LLM call; policy extraction can use ${status.policy_timeout_seconds || status.timeout_seconds}s. Policy cache entries: ${status.policy_cache_entries || 0}. Limited profile evidence may be sent to the provider.`;
@@ -286,8 +295,8 @@ async function checkAiStatus() {
     }
     notice.className = "db-notice show warn";
     notice.textContent = status.enabled
-      ? "AI agent mode is enabled, but OPENAI_API_KEY is missing. Deterministic fallback will be used."
-      : "AI agent mode is off. Deterministic agents will run; set PDDB_LLM_ENABLED=true and OPENAI_API_KEY to enable LLM reasoning.";
+      ? "AI agent mode is enabled, but the API key is missing. Required AI-agent scans will fail until the provider is configured."
+      : "AI agent mode is off. Required AI-agent scans will fail; set PDDB_LLM_ENABLED=true and a valid API key to run live LLM agents.";
   } catch (error) {
     notice.className = "db-notice show warn";
     notice.textContent = "Could not check AI agent status.";
@@ -339,6 +348,7 @@ async function startScan() {
     enable_masking_preview: els.maskingPreviewInput.checked,
     privacy_mode: els.privacyModeSelect?.value || "external_llm_limited",
     llm_model: els.llmModelSelect?.value || "inclusionai/ling-2.6-1t:free",
+    require_ai_agents: true,
     demo_mode: database === "demo_northwind",
   };
 
@@ -497,7 +507,7 @@ async function exportArtifact(kind, format) {
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
-    showToast(`Exported ${filename}.`);
+    showToast(`Downloaded ${filename} through the browser.`);
   } catch (error) {
     showToast(error.message || "Export failed.");
   }
@@ -749,7 +759,7 @@ function workflowHandoffSummary(name) {
     },
     "Remediation & Masking Agent": {
       input: "Findings, risk score, classifications, and sample-safe examples.",
-      output: "Masking actions, remediation recommendations, and report-ready summary.",
+      output: "Masking decisions, remediation recommendations, and report-ready summary.",
     },
   };
   return handoffs[name] || {
@@ -913,7 +923,7 @@ function renderLlmResponsePreview(event, debug) {
   } else if (debug?.fallback_used || debug?.error || debug?.output?.llm_error) {
     status = "No schema-valid LLM response was available; see warning/error below.";
   } else if (!attempted) {
-    status = "This step did not call the external LLM in this run.";
+    status = llmNoCallStatus(event, debug);
   }
   return `
     <h4>LLM Response</h4>
@@ -936,12 +946,38 @@ function extractLlmResponse(debug) {
     return { available: true, label: `${output.llm_responses.length} batch response(s) returned by the selected LLM.`, value: output.llm_responses };
   }
   if (output.llm_output && Object.keys(output.llm_output).length) {
-    return { available: true, label: "Response returned by the selected LLM and accepted by the critic.", value: output.llm_output };
+    const rejected = debug?.fallback_used || debug?.error || output.llm_error;
+    return {
+      available: true,
+      label: rejected
+        ? "Raw LLM response was captured but rejected by guardrail validation."
+        : "Response returned by the selected LLM and accepted by the critic.",
+      value: output.llm_output,
+    };
   }
   if (output.discovery_interpretation && debug?.metrics?.llm_attempted && !debug?.fallback_used) {
     return { available: true, label: "Discovery interpretation returned by the selected LLM.", value: output.discovery_interpretation };
   }
   return { available: false, label: "", value: null };
+}
+
+function llmNoCallStatus(event, debug) {
+  if (!debug) {
+    if (event?.status === "pending") {
+      return "This agent has not run yet.";
+    }
+    return "No agent debug record has been written for this step.";
+  }
+  if (isSkippedEvent(event)) {
+    return "This branch was not taken, so no LLM call was made.";
+  }
+  if (debug?.metrics?.cache_hit) {
+    return "No new provider call was needed because cached validated AI output was reused.";
+  }
+  if ((debug?.metrics?.llm_eligible_items || 0) === 0) {
+    return "No LLM call was needed because this agent had no eligible review items.";
+  }
+  return "LLM call is missing from this agent trace; treat this as a workflow issue in required AI-agent mode.";
 }
 
 function renderPromptPreview(event, debug) {
@@ -1105,12 +1141,32 @@ function renderFindings() {
         <td>${finding.personal_data ? "Yes" : "No"}</td>
         <td class="risk-${escapeHtml(compliance?.risk_level || "low")}">${escapeHtml(compliance?.risk_level || "low")}</td>
         <td>${Math.round((finding.confidence || 0) * 100)}%</td>
-        <td>${escapeHtml((finding.evidence?.deterministic_signals || []).join(", ") || "metadata")}</td>
+        <td>${renderFindingEvidence(finding)}</td>
         <td>${escapeHtml(compliance?.recommendation || finding.reason)}</td>
       `;
       return tr;
     })
   );
+}
+
+function renderFindingEvidence(finding) {
+  const evidence = finding.evidence || {};
+  const signals = evidence.deterministic_signals || [];
+  const samples = evidence.sample_values || evidence.sampleValues || [];
+  const details = [];
+  if (evidence.data_type) {
+    details.push(`Type: ${evidence.data_type}`);
+  }
+  if (Array.isArray(signals) && signals.length) {
+    details.push(`Signals: ${signals.slice(0, 5).join(", ")}`);
+  }
+  if (Array.isArray(samples) && samples.length) {
+    details.push(`Examples: ${samples.slice(0, 5).map(displayValue).join(" | ")}`);
+  }
+  if (!details.length) {
+    details.push("Metadata only");
+  }
+  return `<span class="evidence-cell">${escapeHtml(details.join(" · "))}</span>`;
 }
 
 function renderReport() {
@@ -1122,9 +1178,9 @@ function renderReport() {
   els.scoreBar.style.width = `${score || 0}%`;
   const remediationColumns = remediationRows();
   els.scoreDetail.innerHTML = `
-    <button class="score-action" data-report-action="classified"><span>Classified columns</span><b>${state.findings.length || "--"}</b></button>
+    <button class="score-action" data-report-action="classified"><span>Classified columns</span><b>${state.findings.length || "--"}${state.report?.database_overview?.profiled_columns ? ` / ${state.report.database_overview.profiled_columns}` : ""}</b></button>
     <button class="score-action" data-report-action="findings"><span>Needs remediation</span><b>${remediationColumns.length || "--"}</b></button>
-    <button class="score-action" data-report-action="masking"><span>Masking actions</span><b>${state.masking.length || "--"}</b></button>
+    <button class="score-action" data-report-action="masking"><span>Masking decisions</span><b>${state.masking.length || "--"}</b></button>
   `;
   els.scoreDetail.querySelectorAll("[data-report-action]").forEach((button) => {
     button.addEventListener("click", () => handleReportAction(button.dataset.reportAction));
@@ -1173,7 +1229,7 @@ function renderReport() {
         <span><b>${escapeHtml(displayValue(score))}</b>Overall score</span>
         <button type="button" class="report-metric-action" data-report-action="review"><b>${pendingReviewCount}</b>Human review</button>
         <span><b>${state.complianceFindings.length}</b>Findings</span>
-        <span><b>${state.masking.length}</b>Masking actions</span>
+        <span><b>${state.masking.length}</b>Masking decisions</span>
       </div>
     </section>
     <h3>Human Review</h3>
@@ -1224,9 +1280,9 @@ function renderReport() {
 }
 
 function renderMasking() {
-  els.maskingCount.textContent = `${state.masking.length} actions`;
+  els.maskingCount.textContent = `${state.masking.length} decisions`;
   if (!state.masking.length) {
-    setEmptyRow(els.maskingBody, 6, "No masking actions available.");
+    setEmptyRow(els.maskingBody, 6, "No masking decisions available.");
     return;
   }
   els.maskingBody.replaceChildren(
@@ -1389,19 +1445,19 @@ function renderReviewEvidence(item) {
   const sampleValues = evidence.sample_values || evidence.sampleValues;
   const signals = evidence.deterministic_signals || [];
   const details = [];
-  if (Array.isArray(signals) && signals.length) {
-    details.push(`Signals: ${signals.slice(0, 4).join(", ")}`);
-  }
-  if (Array.isArray(sampleValues) && sampleValues.length) {
-    details.push(`Samples: ${sampleValues.slice(0, 3).join(" | ")}`);
-  }
   if (evidence.data_type) {
     details.push(`Type: ${evidence.data_type}`);
+  }
+  if (Array.isArray(signals) && signals.length) {
+    details.push(`Signals: ${signals.slice(0, 5).join(", ")}`);
+  }
+  if (Array.isArray(sampleValues) && sampleValues.length) {
+    details.push(`Examples: ${sampleValues.slice(0, 5).map(displayValue).join(" | ")}`);
   }
   if (!details.length) {
     return "";
   }
-  return `<small>${escapeHtml(details.join(" · "))}</small>`;
+  return `<small class="review-evidence">${escapeHtml(details.join(" · "))}</small>`;
 }
 
 async function handleReviewAction(button) {
@@ -1718,7 +1774,7 @@ function agentPayloadSummary(agentName, debug) {
   if (agentName.includes("Remediation")) {
     return {
       input: "Findings, risk scores, classifications, policy masking recommendations, and sample values.",
-      output: `${output.masking_plan_items || 0} masking actions and preview-safe remediation recommendations.`,
+      output: `${output.masking_plan_items || 0} masking decisions and preview-safe remediation recommendations.`,
     };
   }
   if (agentName.includes("Report")) {
@@ -1789,7 +1845,7 @@ function agentValueSummary(agentName) {
   }
   if (agentName.includes("Remediation")) {
     return {
-      deterministic: "The agent can only produce preview-safe masking actions; it cannot write to the source database.",
+      deterministic: "The agent can only produce preview-safe masking decisions; it cannot write to the source database.",
       agentic: "AI adds value by turning findings into prioritized remediation guidance and report language.",
       product: "The output becomes an action plan, not just a diagnostic table.",
     };
@@ -1860,7 +1916,19 @@ function agentTimingText(event, debug) {
   const base = durationLabel(event);
   const metrics = debug?.metrics || {};
   if (!metrics.llm_attempted) {
-    return `${base} · no external LLM call recorded`;
+    if (!debug || event?.status === "pending") {
+      return `${base} · not run yet`;
+    }
+    if (isSkippedEvent(event)) {
+      return `${base} · branch not taken`;
+    }
+    if (metrics.cache_hit) {
+      return `${base} · cached validated AI output reused`;
+    }
+    if ((metrics.llm_eligible_items || 0) === 0) {
+      return `${base} · no LLM-eligible items`;
+    }
+    return `${base} · LLM call missing from trace`;
   }
   const elapsed = formatMs(metrics.llm_elapsed_ms);
   const deadline = metrics.llm_deadline_seconds ? `${metrics.llm_deadline_seconds}s per-call deadline` : "deadline not recorded";

@@ -16,6 +16,7 @@ class RunArtifactWriter:
         run_dir = self._run_dir(state.scan_id)
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "agent_traces").mkdir(exist_ok=True)
+        (run_dir / "exports").mkdir(exist_ok=True)
         self._write_json(run_dir / "run_manifest.json", self._manifest(state))
         self._write_json(run_dir / "workflow_state_snapshot.json", state.model_dump(mode="json"))
         self._write_jsonl(run_dir / "tool_calls.jsonl", [item.model_dump(mode="json") for item in state.tool_call_records])
@@ -25,6 +26,14 @@ class RunArtifactWriter:
         self._write_json(run_dir / "replay_comparisons.json", state.replay_comparisons)
         self._write_json(run_dir / "prompt_eval_summary.json", self._prompt_eval_summary(state))
         self._write_json(run_dir / "improvement_recommendations.json", self._improvement_recommendations(state))
+        if state.report is not None:
+            self._write_json(run_dir / "exports" / "report.json", state.report.model_dump(mode="json"))
+            (run_dir / "exports" / "report.md").write_text(state.report.markdown, encoding="utf-8")
+        if state.masking_plan:
+            self._write_json(
+                run_dir / "exports" / "masking-plan.json",
+                {"masking_plan": [item.model_dump(mode="json") for item in state.masking_plan]},
+            )
         state.agent_artifact_paths = {"run_dir": str(run_dir)}
         for index, record in enumerate(state.debug_records, start=1):
             filename = f"{index:02d}_{self._slug(record.agent_name)}.json"
@@ -160,4 +169,3 @@ class RunArtifactWriter:
 
 
 artifact_writer = RunArtifactWriter()
-

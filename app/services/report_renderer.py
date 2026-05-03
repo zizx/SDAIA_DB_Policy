@@ -133,6 +133,7 @@ class ReportRenderer:
             agent_timeline=[event.model_dump(mode="json") for event in timeline],
             database_overview={
                 "classified_columns": len(classifications),
+                "profiled_columns": len(classifications),
                 "findings": len(findings),
                 "human_review_required": review_count,
             },
@@ -206,7 +207,7 @@ class ReportRenderer:
             lines.append("- No pending human-review classification items.")
         lines.extend(["", "## Score Calculation"])
         if score_explanation:
-            preferred_keys = ["overall", "column_score_method", "principle_score_method"]
+            preferred_keys = ["overall", "column_score_method", "classification_summary", "principle_score_method"]
             for key in preferred_keys:
                 if key in score_explanation:
                     lines.append(f"- {score_explanation[key]}")

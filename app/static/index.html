@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>PDDB Compliance</title>
-    <link rel="stylesheet" href="/static/styles.css?v=260502-15" />
+    <link rel="stylesheet" href="/static/styles.css?v=260503-05" />
   </head>
   <body>
     <div class="app-shell">
@@ -78,6 +78,7 @@
                 Database
                 <select id="databaseSelect" name="database">
                   <option value="northwind">PostgreSQL Northwind</option>
+                  <option value="pagila">PostgreSQL Pagila / Sakila</option>
                 </select>
               </label>
               <div class="db-notice" id="dbNotice"></div>
@@ -110,7 +111,7 @@
                 <span class="privacy-help">
                   <span>External limited <button class="help-tip" type="button" aria-label="External LLM limited explanation" title="Allows selected schema metadata, deterministic signals, and a small sample set to be sent to the configured external LLM provider. Best for agent reasoning, but least private.">!</button></span>
                   <span>External redacted <button class="help-tip" type="button" aria-label="External LLM redacted explanation" title="Uses the external LLM but redacts or minimizes sample values before persistence/provider use where supported. Safer for demos with realistic data.">!</button></span>
-                  <span>Local only <button class="help-tip" type="button" aria-label="Local only explanation" title="Does not send sample values to an external LLM. The workflow uses local deterministic tools and safe fallbacks, so AI reasoning may be limited.">!</button></span>
+                  <span>Local only <button class="help-tip" type="button" aria-label="Local only explanation" title="Does not send sample values to an external LLM. Demo AI-agent scans will be rejected in this mode because the project is meant to prove live AI-agent behavior.">!</button></span>
                 </span>
               </label>
               <label>
@@ -256,7 +257,7 @@
           <div class="section-heading">
             <h2>Masking Preview</h2>
             <div class="topbar-actions">
-              <span id="maskingCount">0 actions</span>
+              <span id="maskingCount">0 decisions</span>
               <button class="ghost-button" id="exportMaskingJsonButton" type="button">Export JSON</button>
               <button class="ghost-button" id="exportMaskingCsvButton" type="button">Export CSV</button>
             </div>
@@ -293,6 +294,6 @@
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
     <div class="help-popover" id="helpPopover" role="tooltip" aria-hidden="true"></div>
-    <script src="/static/app.js?v=260502-15"></script>
+    <script src="/static/app.js?v=260503-05"></script>
   </body>
 </html>

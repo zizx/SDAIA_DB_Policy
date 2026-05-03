@@ -18,6 +18,9 @@ def test_report_and_masking_exports_are_downloadable(tmp_path, monkeypatch):
             "sample_size": 3,
             "enable_masking_preview": True,
             "demo_mode": True,
+            "privacy_mode": "local_only",
+            "llm_model": None,
+            "require_ai_agents": False,
         },
     )
     assert response.status_code == 200

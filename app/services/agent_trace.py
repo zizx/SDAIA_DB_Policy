@@ -99,8 +99,12 @@ def assessment(
             "quality": deterministic_quality,
         }
     if fallback_used:
+        if error and "exceeded" not in str(error).lower():
+            efficiency = "The provider returned output that failed this agent's guardrail validation."
+        else:
+            efficiency = "Provider latency exceeded the app deadline, so the workflow protected the user experience with fallback."
         return {
-            "efficiency": "Provider latency exceeded the app deadline, so the workflow protected the user experience with fallback.",
+            "efficiency": efficiency,
             "feasibility": "Feasible for MVP with fallback, but production should tune model choice, deadline, and batching.",
             "quality": deterministic_quality,
         }

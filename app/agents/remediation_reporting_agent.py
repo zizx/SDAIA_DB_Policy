@@ -123,7 +123,7 @@ class RemediationMaskingReportingAgent:
                 attempted=llm_attempted,
                 fallback_used=fallback_used,
                 error=llm_error,
-                deterministic_quality="Deterministic reporting keeps scores, findings, masking actions, and limitations traceable to prior agents.",
+                deterministic_quality="Deterministic reporting keeps scores, findings, masking decisions, and limitations traceable to prior agents.",
             ),
             validation_status="passed",
             fallback_used=fallback_used,
@@ -138,7 +138,7 @@ class RemediationMaskingReportingAgent:
                 (prompt_text if prompt_text is not None else (load_prompt(PROMPT_VERSION) or ""))
                 + "\n"
                 "You improve executive report wording for a compliance dashboard. "
-                "Do not change scores, findings, masking actions, or limitations. "
+                "Do not change scores, findings, masking decisions, or limitations. "
                 "Preserve human-review warnings and LLM fallback warnings. "
                 "Return concise JSON fields only."
             ),

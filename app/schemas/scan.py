@@ -46,6 +46,7 @@ class ScanRequest(BaseModel):
     demo_mode: bool = False
     privacy_mode: PrivacyMode = PrivacyMode.EXTERNAL_LLM_LIMITED
     llm_model: str | None = "inclusionai/ling-2.6-1t:free"
+    require_ai_agents: bool = True
 
     @field_validator("llm_model")
     @classmethod

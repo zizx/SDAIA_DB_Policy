@@ -31,6 +31,10 @@ class ClassificationAgentTests(unittest.TestCase):
                 self.profile("Categories", "Picture", data_type="bytea", samples=["b''"]),
                 self.profile("Order Details", "UnitPrice", data_type="numeric", samples=[18.0]),
                 self.profile("Customers", "CompanyName", samples=["Around the Horn"]),
+                self.profile("Customer", "ActiveBool", data_type="boolean", samples=[True]),
+                self.profile("Customer", "LastUpdate", data_type="timestamp without time zone", samples=["2026-05-03 07:35:45"]),
+                self.profile("Film", "Rating", samples=["PG", "PG-13"]),
+                self.profile("Country", "Country", samples=["Saudi Arabia", "United States"]),
             ],
             policy,
         )
@@ -58,8 +62,20 @@ class ClassificationAgentTests(unittest.TestCase):
         self.assertEqual(categories["Categories.Picture"], ClassificationCategory.NON_PERSONAL)
         self.assertEqual(categories["Order Details.UnitPrice"], ClassificationCategory.NON_PERSONAL)
         self.assertEqual(categories["Customers.CompanyName"], ClassificationCategory.BUSINESS_IDENTIFIER)
+        self.assertEqual(categories["Customer.ActiveBool"], ClassificationCategory.NON_PERSONAL)
+        self.assertEqual(categories["Customer.LastUpdate"], ClassificationCategory.NON_PERSONAL)
+        self.assertEqual(categories["Film.Rating"], ClassificationCategory.NON_PERSONAL)
+        self.assertEqual(categories["Country.Country"], ClassificationCategory.NON_PERSONAL)
         self.assertFalse(review_flags["Categories.Description"])
         self.assertFalse(review_flags["Order Details.UnitPrice"])
+        self.assertFalse(review_flags["Orders.OrderID"])
+        self.assertFalse(review_flags["Customer.ActiveBool"])
+        self.assertFalse(review_flags["Customer.LastUpdate"])
+        self.assertFalse(review_flags["Film.Rating"])
+        self.assertIn(
+            "sample_values",
+            next(result for result in results if result.identifier == "Employees.HomePhone").evidence,
+        )
 
     def profile(
         self,

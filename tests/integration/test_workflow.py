@@ -51,6 +51,9 @@ class WorkflowIntegrationTests(unittest.TestCase):
                 purpose="development_testing",
                 sample_size=5,
                 enable_masking_preview=True,
+                privacy_mode="local_only",
+                llm_model=None,
+                require_ai_agents=False,
             )
         )
 
@@ -72,6 +75,9 @@ class WorkflowIntegrationTests(unittest.TestCase):
                 sample_size=5,
                 enable_masking_preview=True,
                 demo_mode=True,
+                privacy_mode="local_only",
+                llm_model=None,
+                require_ai_agents=False,
             )
         )
 
@@ -107,6 +113,35 @@ class WorkflowIntegrationTests(unittest.TestCase):
             ],
         )
         self.assertIn("LLM call failed", event.warnings[0])
+
+    def test_required_ai_agent_failure_marks_event_failed(self):
+        workflow = ComplianceWorkflow()
+        state = workflow.initialize(
+            ScanRequest(
+                database="demo_northwind",
+                demo_mode=True,
+                privacy_mode="external_llm_limited",
+                llm_model="inclusionai/ling-2.6-1t:free",
+                require_ai_agents=True,
+            )
+        )
+        event = state.agent_timeline[0]
+        debug = DebugRecord(
+            scan_id=state.scan_id,
+            agent_name=event.name,
+            prompt_version="policy_rule_agent_v1.0",
+            model="fake-llm",
+            metrics={"llm_available": True, "llm_attempted": True, "llm_eligible_items": 1},
+            validation_status=ValidationStatus.PASSED,
+            fallback_used=True,
+            error="provider timeout",
+        )
+
+        with self.assertRaises(RuntimeError):
+            workflow._enforce_required_ai_agent_success(state, event, debug)
+
+        self.assertEqual(event.status, WorkflowStatus.FAILED)
+        self.assertIn("required LLM call failed", event.error)
 
     def test_persisted_passed_policy_validation_warning_is_sanitized_for_api(self):
         warning = "48 validation errors for PolicyRulePack detection_rules.0.pattern Field required"

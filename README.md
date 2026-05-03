@@ -27,6 +27,26 @@ PDDB_DB_USER="$(whoami)"
 PDDB_DB_PASSWORD=
 ```
 
+Optional second PostgreSQL sample database adapter:
+
+```bash
+PDDB_PAGILA_DB_HOST=localhost
+PDDB_PAGILA_DB_PORT=5432
+PDDB_PAGILA_DB_NAME=pagila
+PDDB_PAGILA_DB_USER="$(whoami)"
+PDDB_PAGILA_DB_PASSWORD=
+```
+
+If the Pagila variables are omitted, the app reuses the normal PostgreSQL host,
+port, user, and password, with database name `pagila`. The source database is
+still read-only from the app's perspective.
+
+For a local second-database demo, load the bundled Pagila-style sample:
+
+```bash
+/opt/homebrew/opt/postgresql@15/bin/psql -d postgres -f scripts/setup_pagila_sample.sql
+```
+
 Optional OpenRouter-backed agent mode:
 
 ```bash

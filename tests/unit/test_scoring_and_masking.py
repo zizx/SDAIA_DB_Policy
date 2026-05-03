@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 
 from app.agents.classification_agent import PersonalDataClassificationAgent
 from app.agents.compliance_scoring_agent import ComplianceRiskScoringAgent
@@ -9,6 +10,19 @@ from app.services.deterministic_signals import apply_deterministic_signals
 from app.services.masking_service import MaskingService
 from app.services.policy_loader import load_policy_pack
 from app.services.report_renderer import ReportRenderer
+
+
+class WrongCountLLMClient:
+    available = True
+    config = SimpleNamespace(model="test-model")
+
+    def request_json(self, **kwargs):
+        return {
+            "explanations": {
+                "classification_summary": "999 personal-data records were found.",
+                "data_minimization": "LLM wording may improve this principle.",
+            }
+        }
 
 
 class ScoringAndMaskingTests(unittest.TestCase):
@@ -100,7 +114,41 @@ class ScoringAndMaskingTests(unittest.TestCase):
 
         self.assertEqual(report.human_review_summary["pending_count"], 1)
         self.assertEqual(report.database_overview["human_review_required"], 1)
+        self.assertEqual(report.database_overview["profiled_columns"], 1)
         self.assertIn("1 classification decision is pending human review", report.executive_summary)
+
+    def test_llm_cannot_override_structured_classification_counts(self):
+        policy = load_policy_pack()
+        profiles = apply_deterministic_signals(
+            [
+                ColumnProfile(
+                    table="Employees",
+                    column="HomePhone",
+                    data_type="varchar",
+                    is_nullable=True,
+                    row_count=9,
+                    sample_values=["(206) 555-9857"],
+                ),
+                ColumnProfile(
+                    table="Products",
+                    column="ProductName",
+                    data_type="varchar",
+                    is_nullable=False,
+                    row_count=1,
+                    sample_values=["Chai"],
+                ),
+            ],
+            policy,
+        )
+        classifications, _ = PersonalDataClassificationAgent().run("scan-1", profiles, policy)
+
+        _, scores, _ = ComplianceRiskScoringAgent(WrongCountLLMClient()).run(
+            "scan-1", classifications, policy, "development_testing"
+        )
+
+        self.assertIn("1 personal-data columns", scores.explanations["classification_summary"])
+        self.assertNotIn("999", scores.explanations["classification_summary"])
+        self.assertEqual(scores.explanations["data_minimization"], "LLM wording may improve this principle.")
 
 
 if __name__ == "__main__":

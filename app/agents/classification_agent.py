@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import Counter
 import os
+import time
 
 from pydantic import ValidationError
 
@@ -72,6 +73,9 @@ PERSONAL_CATEGORIES = {
 
 CATALOG_REFERENCE_TABLES = {
     "categories",
+    "city",
+    "country",
+    "film",
     "products",
     "orderdetails",
     "region",
@@ -92,6 +96,10 @@ CATALOG_REFERENCE_COLUMNS = {
     "unitsonorder",
     "reorderlevel",
     "discontinued",
+    "city",
+    "country",
+    "rating",
+    "releaseyear",
     "regiondescription",
     "territorydescription",
     "statename",
@@ -131,18 +139,27 @@ class PersonalDataClassificationAgent:
         llm_batch_timings: list[dict[str, object]] = []
         llm_responses: list[dict[str, object]] = []
         llm_normalization_notes: list[str] = []
+        llm_retry_count = 0
+        llm_failed_batches = 0
         prompt_text = load_prompt(PROMPT_VERSION) or ""
+        selected_profiles: list[ColumnProfile] = []
         if self.llm_client.available:
-            review_profiles = [
-                profile
+            review_pairs = [
+                (profile, result)
                 for profile, result in zip(profiles, results, strict=True)
                 if result.requires_human_review or result.category == ClassificationCategory.UNKNOWN
             ]
+            review_profiles = [profile for profile, _ in review_pairs]
             llm_review_count = len(review_profiles)
             if review_profiles:
-                max_profiles = int(os.getenv("PDDB_LLM_MAX_REVIEW_PROFILES", "12"))
-                llm_batch_size = max(1, int(os.getenv("PDDB_LLM_REVIEW_BATCH_SIZE", "4")))
-                selected_profiles = review_profiles[:max_profiles]
+                max_profiles = int(os.getenv("PDDB_LLM_MAX_REVIEW_PROFILES", "60"))
+                llm_batch_size = max(1, int(os.getenv("PDDB_LLM_REVIEW_BATCH_SIZE", "8")))
+                llm_batch_retries = max(0, int(os.getenv("PDDB_LLM_BATCH_RETRIES", "2")))
+                llm_batch_retry_delay_seconds = max(
+                    0.0,
+                    float(os.getenv("PDDB_LLM_BATCH_RETRY_DELAY_SECONDS", "2")),
+                )
+                selected_profiles = self._select_llm_review_profiles(review_pairs, max_profiles)
                 llm_submitted_count = len(selected_profiles)
                 llm_attempted = True
                 timer = start_timer()
@@ -154,15 +171,19 @@ class PersonalDataClassificationAgent:
                 ):
                     batch_timer = start_timer()
                     try:
-                        response = self._request_llm_classification_batch(
+                        response, attempts, retry_errors = self._request_llm_classification_batch_with_retries(
                             batch_profiles,
                             policy,
                             prompt_text,
+                            max_retries=llm_batch_retries,
+                            retry_delay_seconds=llm_batch_retry_delay_seconds,
                         )
+                        llm_retry_count += max(0, attempts - 1)
                         llm_responses.append(
                             {
                                 "batch": batch_number,
                                 "profiles": len(batch_profiles),
+                                "attempts": attempts,
                                 "response": response,
                             }
                         )
@@ -177,12 +198,15 @@ class PersonalDataClassificationAgent:
                             {
                                 "batch": batch_number,
                                 "profiles": len(batch_profiles),
+                                "attempts": attempts,
                                 "elapsed_ms": elapsed_ms(batch_timer),
                                 "status": "completed",
+                                "retry_errors": retry_errors,
                             }
                         )
                     except LLMUnavailable as exc:
                         error = str(exc)
+                        llm_failed_batches += 1
                         llm_batch_timings.append(
                             {
                                 "batch": batch_number,
@@ -199,9 +223,10 @@ class PersonalDataClassificationAgent:
                     llm_error = " | ".join(llm_errors)
 
         counts = Counter(result.category.value for result in results)
+        configured_llm_batch_size = max(1, int(os.getenv("PDDB_LLM_REVIEW_BATCH_SIZE", "8")))
         llm_batch_count = (
-            (llm_submitted_count + max(1, int(os.getenv("PDDB_LLM_REVIEW_BATCH_SIZE", "4"))) - 1)
-            // max(1, int(os.getenv("PDDB_LLM_REVIEW_BATCH_SIZE", "4")))
+            (llm_submitted_count + configured_llm_batch_size - 1)
+            // configured_llm_batch_size
             if llm_submitted_count
             else 0
         )
@@ -225,6 +250,10 @@ class PersonalDataClassificationAgent:
                 "llm_batch_timings": llm_batch_timings,
                 "llm_responses": llm_responses,
                 "llm_normalization_notes": llm_normalization_notes,
+                "llm_retry_count": llm_retry_count,
+                "llm_failed_batches": llm_failed_batches,
+                "llm_selected_profiles": [profile.identifier for profile in selected_profiles],
+                "llm_skipped_review_profiles": max(0, llm_review_count - llm_submitted_count),
             },
             conversation=llm_conversation(
                 prompt_title="Classification prompt",
@@ -233,9 +262,9 @@ class PersonalDataClassificationAgent:
                 payload_summary={
                     "review_profiles": llm_review_count,
                     "submitted_profiles": llm_submitted_count,
-                    "submitted_limit": int(os.getenv("PDDB_LLM_MAX_REVIEW_PROFILES", "12")),
+                    "submitted_limit": int(os.getenv("PDDB_LLM_MAX_REVIEW_PROFILES", "60")),
                     "submitted_batches": llm_batch_count,
-                    "batch_size": int(os.getenv("PDDB_LLM_REVIEW_BATCH_SIZE", "4")),
+                    "batch_size": configured_llm_batch_size,
                     "sample_values_per_profile": 3,
                     "policy": policy.policy_name,
                 },
@@ -260,7 +289,7 @@ class PersonalDataClassificationAgent:
                     submitted_items=llm_submitted_count,
                     eligible_items=llm_review_count,
                 ),
-                "llm_call_count": llm_batch_count,
+                "llm_call_count": llm_batch_count + llm_retry_count,
                 "llm_average_call_ms": (
                     round(
                         sum(item["elapsed_ms"] for item in llm_batch_timings if isinstance(item.get("elapsed_ms"), int))
@@ -270,6 +299,8 @@ class PersonalDataClassificationAgent:
                     else None
                 ),
                 "llm_batch_timings": llm_batch_timings,
+                "llm_retry_count": llm_retry_count,
+                "llm_failed_batches": llm_failed_batches,
             },
             product_assessment=assessment(
                 attempted=llm_attempted,
@@ -282,6 +313,53 @@ class PersonalDataClassificationAgent:
             error=llm_error,
         )
         return results, debug
+
+    def _request_llm_classification_batch_with_retries(
+        self,
+        review_profiles: list[ColumnProfile],
+        policy: PolicyRulePack,
+        prompt_text: str | None,
+        *,
+        max_retries: int,
+        retry_delay_seconds: float,
+    ) -> tuple[dict, int, list[dict[str, object]]]:
+        retry_errors: list[dict[str, object]] = []
+        attempts_allowed = max_retries + 1
+        for attempt in range(1, attempts_allowed + 1):
+            try:
+                return (
+                    self._request_llm_classification_batch(
+                        review_profiles,
+                        policy,
+                        prompt_text,
+                    ),
+                    attempt,
+                    retry_errors,
+                )
+            except LLMUnavailable as exc:
+                error = str(exc)
+                retry_errors.append({"attempt": attempt, "error": error})
+                if attempt >= attempts_allowed or not self._is_retryable_llm_error(error):
+                    if attempt > 1:
+                        raise LLMUnavailable(f"after {attempt} attempts: {error}") from exc
+                    raise
+                if retry_delay_seconds > 0:
+                    time.sleep(retry_delay_seconds * attempt)
+        raise LLMUnavailable("LLM classification batch failed without returning a result.")
+
+    def _is_retryable_llm_error(self, error: str) -> bool:
+        text = str(error).lower()
+        retry_markers = [
+            "429",
+            "rate-limit",
+            "rate limited",
+            "rate-limited",
+            "too many requests",
+            "temporarily",
+            "try again",
+            "retry shortly",
+        ]
+        return any(marker in text for marker in retry_markers)
 
     def _chunks(
         self,
@@ -317,6 +395,10 @@ class PersonalDataClassificationAgent:
         context_result = self._contextual_business_result(profile, normalized_table, normalized_column)
         if context_result:
             return context_result
+
+        operational_result = self._operational_metadata_result(profile, normalized_column)
+        if operational_result:
+            return operational_result
 
         signal_text = " ".join(profile.deterministic_signals).lower()
         category = self._category_from_signals(signal_text)
@@ -406,6 +488,46 @@ class PersonalDataClassificationAgent:
             )
         return None
 
+    def _operational_metadata_result(
+        self,
+        profile: ColumnProfile,
+        normalized_column: str,
+    ) -> ClassificationResult | None:
+        normalized_type = profile.data_type.lower()
+        boolean_markers = {
+            "active",
+            "activebool",
+            "enabled",
+            "disabled",
+            "deleted",
+            "isactive",
+            "isdeleted",
+        }
+        audit_timestamp_markers = {
+            "lastupdate",
+            "updatedat",
+            "modifiedat",
+            "lastmodified",
+            "createdat",
+            "insertedat",
+            "rowversion",
+        }
+        if normalized_column in boolean_markers or normalized_type == "boolean":
+            return self._result(
+                profile,
+                ClassificationCategory.NON_PERSONAL,
+                0.93,
+                "Operational boolean/status flag does not identify a natural person by itself.",
+            )
+        if normalized_column in audit_timestamp_markers:
+            return self._result(
+                profile,
+                ClassificationCategory.NON_PERSONAL,
+                0.92,
+                "Audit/update timestamp is operational metadata, not a personal date such as birth or hire date.",
+            )
+        return None
+
     def _category_from_signals(self, signal_text: str) -> ClassificationCategory | None:
         ordered = [
             ("image_or_photo_data", ClassificationCategory.IMAGE_OR_PHOTO_DATA),
@@ -443,11 +565,81 @@ class PersonalDataClassificationAgent:
             evidence={
                 "deterministic_signals": profile.deterministic_signals,
                 "sample_count": len(profile.sample_values),
+                "sample_values": [str(value) for value in profile.sample_values[:5]],
+                "data_type": profile.data_type,
                 "is_primary_key": profile.is_primary_key,
                 "is_foreign_key": profile.is_foreign_key,
             },
             reason=reason,
-            requires_human_review=confidence < 0.90,
+            requires_human_review=self._requires_human_review(category, confidence),
+        )
+
+    def _requires_human_review(
+        self,
+        category: ClassificationCategory,
+        confidence: float,
+    ) -> bool:
+        if category == ClassificationCategory.UNKNOWN:
+            return True
+        if category == ClassificationCategory.NON_PERSONAL:
+            return confidence < 0.75
+        if category == ClassificationCategory.BUSINESS_IDENTIFIER:
+            return confidence < 0.85
+        return confidence < 0.90
+
+    def _select_llm_review_profiles(
+        self,
+        review_pairs: list[tuple[ColumnProfile, ClassificationResult]],
+        max_profiles: int,
+    ) -> list[ColumnProfile]:
+        prioritized = sorted(
+            review_pairs,
+            key=lambda pair: self._llm_review_priority(pair[0], pair[1]),
+        )
+        return [profile for profile, _ in prioritized[:max_profiles]]
+
+    def _llm_review_priority(
+        self,
+        profile: ColumnProfile,
+        result: ClassificationResult,
+    ) -> tuple[int, str]:
+        normalized_column = normalize_name(profile.column)
+        if result.category == ClassificationCategory.UNKNOWN:
+            return (0, result.identifier)
+        if self._looks_like_operational_metadata(profile, normalized_column):
+            return (1, result.identifier)
+        if result.category in {
+            ClassificationCategory.DATE_RELATED_PERSONAL_DATA,
+            ClassificationCategory.FREE_TEXT_RISK,
+        }:
+            return (2, result.identifier)
+        return (3, result.identifier)
+
+    def _looks_like_operational_metadata(
+        self,
+        profile: ColumnProfile,
+        normalized_column: str,
+    ) -> bool:
+        normalized_type = profile.data_type.lower()
+        return (
+            normalized_type == "boolean"
+            or normalized_column
+            in {
+                "active",
+                "activebool",
+                "enabled",
+                "disabled",
+                "deleted",
+                "isactive",
+                "isdeleted",
+                "lastupdate",
+                "updatedat",
+                "modifiedat",
+                "lastmodified",
+                "createdat",
+                "insertedat",
+                "rowversion",
+            }
         )
 
     def _request_llm_classification_batch(

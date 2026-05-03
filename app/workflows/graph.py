@@ -129,6 +129,14 @@ class ComplianceWorkflow:
         on_update: Callable[[ScanState], None] | None = None,
     ) -> ScanState:
         state.status = "running"
+        if self._ai_required(state) and not self._langgraph_available():
+            error = "Required AI-agent mode cannot run because LangGraph is not installed."
+            state.errors.append(error)
+            state.status = "failed"
+            self._mark_current_failed(state, error)
+            if on_update:
+                on_update(state)
+            return state
         if self._langgraph_available():
             return self._run_langgraph(state, on_update=on_update)
         return self._run_direct(state, on_update=on_update)
@@ -285,6 +293,7 @@ class ComplianceWorkflow:
             {"policy_name": policy.policy_name, "policy_version": policy.policy_version},
         )
         self._attach_agent_warning(event, debug)
+        self._enforce_required_ai_agent_success(state, event, debug)
         self._complete(event, f"Prepared {policy.policy_name} {policy.policy_version}")
         self._branch(state, event.name, BranchDecisionValue.VALID, "Policy Validation Gate", "Policy pack generated or loaded.")
 
@@ -502,6 +511,7 @@ class ComplianceWorkflow:
             )
         )
         self._attach_agent_warning(event, state.debug_records[-1])
+        self._enforce_required_ai_agent_success(state, event, state.debug_records[-1])
         self._complete(event, f"Profiled {len(profiles)} columns through {adapter.adapter_id}")
         self._branch(state, event.name, BranchDecisionValue.VALID, "Personal Data Classification Agent", "Database discovery completed.")
 
@@ -644,6 +654,7 @@ class ComplianceWorkflow:
         debug.prompt_version = state.prompt_versions.get("classification_agent", debug.prompt_version)
         state.debug_records.append(debug)
         self._attach_agent_warning(event, debug)
+        self._enforce_required_ai_agent_success(state, event, debug)
         self._complete(event, f"Classified {len(results)} columns")
         self._branch(state, event.name, BranchDecisionValue.VALID, "Classification Validation Gate", "Classification output produced.")
 
@@ -724,14 +735,19 @@ class ComplianceWorkflow:
             result for result in state.classification_results
             if result.requires_human_review
             or result.category == ClassificationCategory.UNKNOWN
-            or result.confidence < 0.90
         ]
+        known_classifications = {result.identifier: result for result in state.classification_results}
+        allowed_review_identifiers = sorted(known_classifications)
+        required_review_identifiers = [result.identifier for result in review_candidates]
+        critic_items = self._critic_classification_summaries(state.classification_results)
         prompt_version = state.prompt_versions.get("classification_critic_agent", "classification_critic_agent_v1.0")
         prompt_text = load_prompt(prompt_version) or ""
         llm_attempted = False
         llm_elapsed_ms = None
         llm_error = None
         llm_output: dict = {}
+        rejected_llm_outputs: list[dict] = []
+        critic_retry_count = 0
         if self.llm_client.available and state.classification_results:
             llm_attempted = True
             timer = start_timer()
@@ -748,6 +764,9 @@ class ComplianceWorkflow:
                         "policy": state.policy_rule_pack.policy_name if state.policy_rule_pack else "unknown",
                         "purpose": state.purpose,
                         "classification_summary": dict(Counter(result.category.value for result in state.classification_results)),
+                        "allowed_review_identifiers": allowed_review_identifiers,
+                        "required_review_identifiers": required_review_identifiers,
+                        "classification_items": critic_items,
                         "guardrail_review_candidates": [
                             {
                                 "identifier": result.identifier,
@@ -759,27 +778,47 @@ class ComplianceWorkflow:
                             for result in review_candidates[:40]
                         ],
                     },
-                    json_schema={
-                        "type": "object",
-                        "properties": {
-                            "decision": {"type": "string"},
-                            "review_identifiers": {"type": "array", "items": {"type": "string"}},
-                            "rationale": {"type": "string"},
-                        },
-                        "required": ["decision", "review_identifiers", "rationale"],
-                        "additionalProperties": False,
-                    },
+                    json_schema=self._critic_response_schema(allowed_review_identifiers),
                     max_tokens=1200,
                 )
-                known = {result.identifier: result for result in state.classification_results}
-                added = []
-                for identifier in llm_output.get("review_identifiers", []):
-                    if identifier not in known:
-                        raise LLMUnavailable(f"Critic invented column identifier: {identifier}")
-                    candidate = known[identifier]
-                    if candidate not in review_candidates:
-                        review_candidates.append(candidate)
-                        added.append(identifier)
+                try:
+                    added = self._merge_critic_review_identifiers(
+                        llm_output,
+                        known_classifications,
+                        review_candidates,
+                    )
+                except LLMUnavailable as validation_exc:
+                    critic_retry_count = 1
+                    rejected_llm_outputs.append(
+                        {
+                            "error": str(validation_exc),
+                            "response": llm_output,
+                        }
+                    )
+                    llm_output = self.llm_client.request_json(
+                        name="classification_critic_repair",
+                        system=(
+                            prompt_text
+                            + "\nYour previous response failed validation. Return JSON only. "
+                            "The `review_identifiers` array must contain exact values copied from "
+                            "`allowed_review_identifiers`. Do not return category names, risk labels, "
+                            "table names by themselves, or explanations in that array."
+                        ),
+                        payload={
+                            "validation_error": str(validation_exc),
+                            "previous_invalid_response": rejected_llm_outputs[-1]["response"],
+                            "allowed_review_identifiers": allowed_review_identifiers,
+                            "required_review_identifiers": required_review_identifiers,
+                            "classification_items": critic_items,
+                        },
+                        json_schema=self._critic_response_schema(allowed_review_identifiers),
+                        max_tokens=900,
+                    )
+                    added = self._merge_critic_review_identifiers(
+                        llm_output,
+                        known_classifications,
+                        review_candidates,
+                    )
                 llm_output["accepted_added_review_identifiers"] = added
                 llm_elapsed_ms = elapsed_ms(timer)
             except LLMUnavailable as exc:
@@ -793,7 +832,8 @@ class ComplianceWorkflow:
             model=self.llm_client.config.model if self.llm_client.available else "classification-critic-agent-v1",
             input_summary={
                 "classifications": len(state.classification_results),
-                "review_threshold": 0.90,
+                "review_threshold": "category_aware",
+                "review_policy": "requires_human_review flag or unknown category",
                 "llm_available": self.llm_client.available,
             },
             output={
@@ -810,12 +850,19 @@ class ComplianceWorkflow:
                 payload_summary={
                     "classifications": len(state.classification_results),
                     "guardrail_review_candidates": len(review_candidates),
+                    "allowed_review_identifiers": len(allowed_review_identifiers),
+                    "classification_items": len(critic_items),
+                    "review_policy": "requires_human_review flag or unknown category",
                     "category_counts": dict(Counter(result.category.value for result in state.classification_results)),
                 },
                 outcome=(
-                    "LLM critic output was merged with guardrail review candidates."
-                    if llm_attempted and not llm_error
-                    else "Guardrail critic route used for final output."
+                    "LLM critic output was repaired after validation retry and merged with guardrail review candidates."
+                    if llm_attempted and not llm_error and critic_retry_count
+                    else (
+                        "LLM critic output was merged with guardrail review candidates."
+                        if llm_attempted and not llm_error
+                        else "Guardrail critic route used for final output."
+                    )
                 ),
                 error=llm_error,
             ),
@@ -826,10 +873,11 @@ class ComplianceWorkflow:
                     elapsed=llm_elapsed_ms,
                     fallback_used=bool(llm_error),
                     error=llm_error,
-                    submitted_items=min(len(review_candidates), 40) if llm_attempted else 0,
+                    submitted_items=len(critic_items) if llm_attempted else 0,
                     eligible_items=len(state.classification_results),
                 ),
                 "tools_available": ["validate_classifications_tool", "request_human_review_tool"],
+                "critic_retry_count": critic_retry_count,
             },
             product_assessment=assessment(
                 attempted=llm_attempted,
@@ -838,15 +886,80 @@ class ComplianceWorkflow:
                 deterministic_quality="Guardrails require review for unknown, low-confidence, or explicitly flagged classifications.",
             ),
             validation_status=ValidationStatus.PASSED,
+            retry_count=critic_retry_count,
             fallback_used=bool(llm_error),
             error=llm_error,
         )
+        if rejected_llm_outputs:
+            debug.output["rejected_llm_outputs"] = rejected_llm_outputs
+            debug.output["critic_retry_count"] = critic_retry_count
         state.debug_records.append(debug)
         self._attach_agent_warning(event, debug)
+        self._enforce_required_ai_agent_success(state, event, debug)
         self._complete(event, f"Critic decision: {event.critic_result}")
         target = "Human Review Gate" if review_candidates else "Compliance & Risk Scoring Agent"
         decision = BranchDecisionValue.HUMAN_REVIEW if review_candidates else BranchDecisionValue.VALID
         self._branch(state, event.name, decision, target, f"{len(review_candidates)} classifications require review.")
+
+    def _critic_response_schema(self, allowed_review_identifiers: list[str]) -> dict:
+        identifier_schema: dict[str, object] = {"type": "string"}
+        if allowed_review_identifiers:
+            identifier_schema["enum"] = allowed_review_identifiers
+        return {
+            "type": "object",
+            "properties": {
+                "decision": {"type": "string"},
+                "review_identifiers": {"type": "array", "items": identifier_schema},
+                "rationale": {"type": "string"},
+            },
+            "required": ["decision", "review_identifiers", "rationale"],
+            "additionalProperties": False,
+        }
+
+    def _merge_critic_review_identifiers(
+        self,
+        llm_output: dict,
+        known_classifications: dict[str, ClassificationResult],
+        review_candidates: list[ClassificationResult],
+    ) -> list[str]:
+        invalid_identifiers: list[str] = []
+        added: list[str] = []
+        existing = {result.identifier for result in review_candidates}
+        for raw_identifier in llm_output.get("review_identifiers", []):
+            identifier = str(raw_identifier)
+            if identifier not in known_classifications:
+                invalid_identifiers.append(identifier)
+                continue
+            if identifier not in existing:
+                review_candidates.append(known_classifications[identifier])
+                existing.add(identifier)
+                added.append(identifier)
+        if invalid_identifiers:
+            preview = ", ".join(invalid_identifiers[:8])
+            raise LLMUnavailable(f"Critic invented column identifier(s): {preview}")
+        return added
+
+    def _critic_classification_summaries(
+        self,
+        classifications: list[ClassificationResult],
+        limit: int = 120,
+    ) -> list[dict]:
+        items = []
+        for result in classifications[:limit]:
+            evidence = result.evidence or {}
+            items.append(
+                {
+                    "identifier": result.identifier,
+                    "category": result.category.value,
+                    "personal_data": result.personal_data,
+                    "confidence": result.confidence,
+                    "requires_human_review": result.requires_human_review,
+                    "signals": list(evidence.get("deterministic_signals") or [])[:6],
+                    "sample_values": [str(value)[:80] for value in list(evidence.get("sample_values") or [])[:3]],
+                    "reason": result.reason[:240],
+                }
+            )
+        return items
 
     def _run_human_review_node(self, state: ScanState) -> None:
         event = self._begin(state, "Human Review Gate", "Creating review items for unresolved classifications")
@@ -856,7 +969,6 @@ class ComplianceWorkflow:
             if (
                 not result.requires_human_review
                 and result.category != ClassificationCategory.UNKNOWN
-                and result.confidence >= 0.90
             ):
                 continue
             if result.identifier in existing:
@@ -911,6 +1023,7 @@ class ComplianceWorkflow:
         debug.prompt_version = state.prompt_versions.get("compliance_scoring_agent", debug.prompt_version)
         state.debug_records.append(debug)
         self._attach_agent_warning(event, debug)
+        self._enforce_required_ai_agent_success(state, event, debug)
         self._complete(event, f"Generated {len(findings)} findings; score {scores.overall_score}/100")
         self._branch(state, event.name, BranchDecisionValue.VALID, "Scoring Validation Gate", "Scoring output produced.")
 
@@ -963,7 +1076,8 @@ class ComplianceWorkflow:
         debug.prompt_version = state.prompt_versions.get("remediation_reporting_agent", debug.prompt_version)
         state.debug_records.append(debug)
         self._attach_agent_warning(event, debug)
-        self._complete(event, f"Generated {len(plan)} masking actions")
+        self._enforce_required_ai_agent_success(state, event, debug)
+        self._complete(event, f"Generated {len(plan)} masking decisions")
         self._branch(state, event.name, BranchDecisionValue.VALID, "Masking Validation Gate", "Masking output produced.")
 
     def _validate_masking_node(self, state: ScanState) -> None:
@@ -1082,6 +1196,16 @@ class ComplianceWorkflow:
             ValidationStatus.PASSED if runtime.available else ValidationStatus.NOT_RUN,
             runtime.reason,
         )
+        if self._ai_required(state) and not runtime.available:
+            error = (
+                f"{agent_name} could not initialize the required LangChain create_agent runtime"
+                f": {runtime.reason or 'runtime unavailable'}"
+            )
+            event = next((item for item in state.agent_timeline if item.name == agent_name), None)
+            if event:
+                event.warnings.append(self._short_warning(error))
+                self._complete_failed(event, error)
+            raise RuntimeError(error)
 
     def _begin(self, state: ScanState, name: str, task: str) -> TimelineEvent:
         event = next(item for item in state.agent_timeline if item.name == name)
@@ -1124,6 +1248,11 @@ class ComplianceWorkflow:
                 event.warnings.append("Agent used validated fallback output.")
             return
         metrics = debug.metrics or {}
+        retry_count = debug.retry_count or metrics.get("critic_retry_count") or 0
+        if retry_count:
+            event.warnings.append(
+                f"LLM output required {retry_count} validation retry before it was accepted."
+            )
         elapsed = metrics.get("llm_elapsed_ms")
         if not metrics.get("llm_attempted") or not isinstance(elapsed, int):
             return
@@ -1139,6 +1268,38 @@ class ComplianceWorkflow:
         event.warnings.append(
             f"LLM call was slow: {elapsed / 1000:.1f}s total{call_note}. Consider a faster model, smaller batch size, or a higher timeout for live demos."
         )
+
+    def _ai_required(self, state: ScanState) -> bool:
+        return bool(state.scan_config.get("require_ai_agents", True))
+
+    def _enforce_required_ai_agent_success(
+        self,
+        state: ScanState,
+        event: TimelineEvent,
+        debug: DebugRecord,
+    ) -> None:
+        if not self._ai_required(state):
+            return
+        metrics = debug.metrics or {}
+        if metrics.get("cache_hit") is True:
+            return
+        error = None
+        if not metrics.get("llm_available"):
+            error = f"{debug.agent_name} cannot run in required AI-agent mode because the LLM is unavailable."
+        elif debug.error:
+            error = f"{debug.agent_name} required LLM call failed: {debug.error}"
+        elif debug.fallback_used or metrics.get("fallback_used"):
+            error = f"{debug.agent_name} used fallback output in required AI-agent mode."
+        elif not metrics.get("llm_attempted") and metrics.get("llm_eligible_items", 0) > 0:
+            error = f"{debug.agent_name} did not call the LLM even though AI-agent mode is required."
+        if not error:
+            return
+        warning = self._short_warning(error)
+        if warning not in event.warnings:
+            event.warnings.append(warning)
+        self._complete_failed(event, error)
+        self._branch(state, event.name, BranchDecisionValue.SAFE_STOP, "END", warning)
+        raise RuntimeError(error)
 
     def _short_warning(self, warning: str, limit: int = 220) -> str:
         compact = " ".join(str(warning).split())

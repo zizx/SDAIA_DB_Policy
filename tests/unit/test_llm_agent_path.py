@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 from app.agents.classification_agent import PersonalDataClassificationAgent
 from app.schemas.classification import ClassificationCategory
@@ -37,6 +38,17 @@ class TimeoutLLMClient(FakeLLMClient):
         raise LLMUnavailable("LLM request exceeded 25s hard deadline")
 
 
+class RateLimitThenSuccessLLMClient(FakeLLMClient):
+    def __init__(self):
+        self.calls = 0
+
+    def request_json(self, **kwargs):
+        self.calls += 1
+        if self.calls == 1:
+            raise LLMUnavailable("OpenRouter request failed: 429 temporarily rate-limited upstream")
+        return super().request_json(**kwargs)
+
+
 class MissingReasonLLMClient(FakeLLMClient):
     def request_json(self, **kwargs):
         return {
@@ -53,6 +65,30 @@ class MissingReasonLLMClient(FakeLLMClient):
                 }
             ]
         }
+
+
+class DynamicNonPersonalLLMClient(FakeLLMClient):
+    def __init__(self):
+        self.submitted_identifiers = []
+
+    def request_json(self, **kwargs):
+        rows = []
+        for profile in kwargs["payload"]["column_profiles"]:
+            self.submitted_identifiers.append(f"{profile['table']}.{profile['column']}")
+            rows.append(
+                {
+                    "table": profile["table"],
+                    "column": profile["column"],
+                    "category": "non_personal",
+                    "personal_data": False,
+                    "sensitivity": "low",
+                    "confidence": 0.93,
+                    "evidence": {"source": "fake_llm"},
+                    "reason": "Agent resolved this as non-personal from table context and samples.",
+                    "requires_human_review": False,
+                }
+            )
+        return {"classifications": rows}
 
 
 class LLMAgentPathTests(unittest.TestCase):
@@ -106,6 +142,35 @@ class LLMAgentPathTests(unittest.TestCase):
         self.assertIn("Fallback reason", [turn["title"] for turn in debug.conversation])
         self.assertIn("fallback", debug.product_assessment["efficiency"].lower())
 
+    def test_classification_agent_retries_transient_rate_limit(self):
+        policy = load_policy_pack()
+        profiles = [
+            ColumnProfile(
+                table="Orders",
+                column="ShipName",
+                data_type="varchar",
+                is_nullable=True,
+                row_count=830,
+                sample_values=["Maria Anders"],
+            )
+        ]
+        llm_client = RateLimitThenSuccessLLMClient()
+
+        with patch.dict(
+            "os.environ",
+            {"PDDB_LLM_BATCH_RETRIES": "1", "PDDB_LLM_BATCH_RETRY_DELAY_SECONDS": "0"},
+        ):
+            results, debug = PersonalDataClassificationAgent(llm_client).run(
+                "scan-1", profiles, policy
+            )
+
+        self.assertEqual(results[0].category, ClassificationCategory.DIRECT_IDENTIFIER)
+        self.assertFalse(debug.fallback_used)
+        self.assertEqual(llm_client.calls, 2)
+        self.assertEqual(debug.metrics["llm_retry_count"], 1)
+        self.assertEqual(debug.metrics["llm_call_count"], 2)
+        self.assertEqual(debug.output["llm_batch_timings"][0]["attempts"], 2)
+
     def test_classification_agent_repairs_missing_llm_reason(self):
         policy = load_policy_pack()
         profiles = [
@@ -128,6 +193,30 @@ class LLMAgentPathTests(unittest.TestCase):
         self.assertIn("LLM omitted reason", results[0].reason)
         self.assertFalse(debug.fallback_used)
         self.assertIn("Filled missing reason", " ".join(debug.output["llm_normalization_notes"]))
+
+    def test_classification_agent_submits_more_than_first_twelve_review_profiles(self):
+        policy = load_policy_pack()
+        profiles = [
+            ColumnProfile(
+                table="Audit",
+                column=f"Mystery{i}",
+                data_type="varchar",
+                is_nullable=True,
+                row_count=10,
+                sample_values=[f"value-{i}"],
+            )
+            for i in range(13)
+        ]
+        llm_client = DynamicNonPersonalLLMClient()
+
+        results, debug = PersonalDataClassificationAgent(llm_client).run(
+            "scan-1", profiles, policy
+        )
+
+        self.assertEqual(debug.metrics["llm_submitted_items"], 13)
+        self.assertEqual(len(llm_client.submitted_identifiers), 13)
+        self.assertTrue(all(result.category == ClassificationCategory.NON_PERSONAL for result in results))
+        self.assertEqual(debug.output["llm_skipped_review_profiles"], 0)
 
 
 if __name__ == "__main__":

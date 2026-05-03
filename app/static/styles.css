@@ -910,6 +910,12 @@ td {
   line-height: 1.45;
 }
 
+.evidence-cell {
+  display: block;
+  max-width: 360px;
+  color: var(--muted);
+}
+
 th {
   position: sticky;
   top: 0;
@@ -1430,6 +1436,11 @@ tbody tr:last-child td {
   color: var(--muted);
   font-size: 12px;
   line-height: 1.35;
+}
+
+.review-evidence {
+  display: block;
+  max-width: 760px;
 }
 
 .review-item-main p {

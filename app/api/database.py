@@ -9,5 +9,5 @@ router = APIRouter(prefix="/database", tags=["database"])
 
 
 @router.get("/postgres/status")
-def postgres_status() -> dict:
-    return diagnose_postgres()
+def postgres_status(database: str = "northwind") -> dict:
+    return diagnose_postgres(database=database)

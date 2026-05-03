@@ -103,6 +103,7 @@ class ComplianceRiskScoringAgent:
         if principle_scores:
             overall_score = round((column_average + principle_average) / 2)
         explanations = self._score_explanations(
+            classifications=classifications,
             findings=findings,
             column_average=column_average,
             principle_average=principle_average,
@@ -212,6 +213,7 @@ class ComplianceRiskScoringAgent:
 
     def _score_explanations(
         self,
+        classifications: list[ClassificationResult],
         findings: list[ComplianceFinding],
         column_average: float,
         principle_average: float,
@@ -222,6 +224,9 @@ class ComplianceRiskScoringAgent:
         impacts: dict[str, list[int]] = defaultdict(list)
         for finding in findings:
             impacts[finding.principle].append(finding.score_impact)
+        category_counts = Counter(result.category.value for result in classifications)
+        personal_count = sum(1 for result in classifications if result.personal_data)
+        non_personal_count = len(classifications) - personal_count
         explanations = {
             "overall": (
                 f"Overall = round(({column_average:.1f} column average + "
@@ -236,6 +241,12 @@ class ComplianceRiskScoringAgent:
                 "Each principle score is 100 minus the average score impact of findings mapped to "
                 "that principle. Principles without direct schema evidence use a conservative "
                 "evidence-gap score where configured."
+            ),
+            "classification_summary": (
+                f"{personal_count} personal-data columns and {non_personal_count} non-personal/business/unknown "
+                f"columns were classified out of {len(classifications)} profiled columns. Category counts: "
+                + ", ".join(f"{category}={count}" for category, count in sorted(category_counts.items()))
+                + "."
             ),
         }
         for principle, score in principle_scores.items():
@@ -296,5 +307,10 @@ class ComplianceRiskScoringAgent:
             },
         )
         explanations = dict(scores.explanations)
-        explanations.update(response.get("explanations", {}))
+        locked_keys = {"overall", "column_score_method", "principle_score_method", "classification_summary"}
+        for key, value in response.get("explanations", {}).items():
+            if key not in locked_keys:
+                explanations[key] = value
+        for key in locked_keys:
+            explanations[key] = scores.explanations[key]
         return scores.model_copy(update={"explanations": explanations}), response

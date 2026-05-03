@@ -12,7 +12,7 @@ from fastapi.responses import PlainTextResponse, Response
 
 from app.schemas.classification import ClassificationCategory
 from app.schemas.common import Sensitivity
-from app.schemas.debug import DebugRecord
+from app.schemas.debug import DebugRecord, PrivacyMode
 from app.schemas.debug import ReviewStatus
 from app.schemas.scan import HumanCorrectionRequest, ReplayRequest, ReviewResolutionRequest, ScanRequest
 from app.services.llm_client import LLMClient, LLMConfig
@@ -55,6 +55,7 @@ def list_scans() -> dict:
 @router.post("")
 def start_scan(request: ScanRequest, background_tasks: BackgroundTasks) -> dict:
     try:
+        _validate_required_ai_agents(request)
         state = workflow.initialize(request)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -303,9 +304,32 @@ def _run_scan_background(scan_id: str) -> None:
 def _workflow_for_state(state) -> ComplianceWorkflow:
     config = LLMConfig.from_env()
     llm_model = state.scan_config.get("llm_model")
-    if llm_model:
+    if state.privacy_mode.value == "local_only" or llm_model in {None, ""}:
+        config = replace(config, enabled=False)
+    elif llm_model:
         config = replace(config, model=str(llm_model))
     return ComplianceWorkflow(llm_client=LLMClient(config))
+
+
+def _validate_required_ai_agents(request: ScanRequest) -> None:
+    if not request.require_ai_agents:
+        return
+    if request.privacy_mode == PrivacyMode.LOCAL_ONLY:
+        raise ValueError(
+            "Required AI-agent mode cannot run with privacy_mode=local_only. "
+            "Choose External LLM Limited or External LLM Redacted, or disable require_ai_agents for internal tests."
+        )
+    if request.llm_model in {None, ""}:
+        raise ValueError("Required AI-agent mode needs an LLM model selection.")
+    config = LLMConfig.from_env()
+    if request.llm_model:
+        config = replace(config, model=request.llm_model)
+    client = LLMClient(config)
+    if not client.available:
+        raise ValueError(
+            "Required AI-agent mode is unavailable because the LLM provider is not configured. "
+            "Set PDDB_LLM_ENABLED=true and a valid API key, then retry the scan."
+        )
 
 
 def _apply_review_resolution_to_classification(state, item) -> None:
