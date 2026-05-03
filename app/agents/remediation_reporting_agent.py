@@ -3,7 +3,7 @@ from __future__ import annotations
 from app.schemas.classification import ClassificationResult
 from app.schemas.column_profile import ColumnProfile
 from app.schemas.compliance import ComplianceFinding, RiskScores
-from app.schemas.debug import DebugRecord, TimelineEvent
+from app.schemas.debug import DebugRecord, ReviewItem, TimelineEvent
 from app.schemas.masking import MaskingPlanItem
 from app.schemas.policy import PolicyRulePack
 from app.schemas.report import ComplianceReport
@@ -45,6 +45,7 @@ class RemediationMaskingReportingAgent:
         purpose: str,
         timeline: list[TimelineEvent],
         enable_masking_preview: bool,
+        pending_review_items: list[ReviewItem] | None = None,
     ) -> tuple[list[MaskingPlanItem], list[MaskingPlanItem], ComplianceReport, DebugRecord]:
         masking_plan = self.masking_service.generate_plan(profiles, classifications, policy)
         masking_preview = masking_plan if enable_masking_preview else []
@@ -56,17 +57,19 @@ class RemediationMaskingReportingAgent:
             findings=findings,
             scores=scores,
             masking_plan=masking_plan,
+            review_items=pending_review_items,
         )
         fallback_used = False
         llm_error = None
         llm_attempted = False
         llm_elapsed_ms = None
+        llm_response: dict | None = None
         prompt_text = load_prompt(PROMPT_VERSION) or ""
         if self.llm_client.available:
             try:
                 llm_attempted = True
                 timer = start_timer()
-                report = self._enhance_report(report, prompt_text)
+                report, llm_response = self._enhance_report(report, prompt_text)
                 llm_elapsed_ms = elapsed_ms(timer)
             except LLMUnavailable as exc:
                 llm_elapsed_ms = elapsed_ms(timer) if "timer" in locals() else None
@@ -88,6 +91,7 @@ class RemediationMaskingReportingAgent:
                 "masking_plan_items": len(masking_plan),
                 "report_overall_score": report.risk_scores.get("overall_score"),
                 "llm_error": llm_error,
+                "llm_response": llm_response,
             },
             conversation=llm_conversation(
                 prompt_title="Executive report wording prompt",
@@ -127,7 +131,7 @@ class RemediationMaskingReportingAgent:
         )
         return masking_plan, masking_preview, report, debug
 
-    def _enhance_report(self, report: ComplianceReport, prompt_text: str | None = None) -> ComplianceReport:
+    def _enhance_report(self, report: ComplianceReport, prompt_text: str | None = None) -> tuple[ComplianceReport, dict]:
         response = self.llm_client.request_json(
             name="report_wording",
             system=(
@@ -135,6 +139,7 @@ class RemediationMaskingReportingAgent:
                 + "\n"
                 "You improve executive report wording for a compliance dashboard. "
                 "Do not change scores, findings, masking actions, or limitations. "
+                "Preserve human-review warnings and LLM fallback warnings. "
                 "Return concise JSON fields only."
             ),
             payload={
@@ -142,6 +147,8 @@ class RemediationMaskingReportingAgent:
                 "key_risks": report.key_risks,
                 "remediation_actions": report.remediation_actions,
                 "limitations": report.limitations,
+                "human_review_summary": report.human_review_summary,
+                "llm_warnings": report.llm_warnings,
             },
             json_schema={
                 "type": "object",
@@ -154,12 +161,23 @@ class RemediationMaskingReportingAgent:
                 "additionalProperties": False,
             },
         )
-        return report.model_copy(
-            update={
-                "executive_summary": response.get("executive_summary", report.executive_summary),
-                "key_risks": response.get("key_risks", report.key_risks),
-                "remediation_actions": response.get(
-                    "remediation_actions", report.remediation_actions
-                ),
-            }
+        key_risks = response.get("key_risks", report.key_risks)
+        remediation_actions = response.get("remediation_actions", report.remediation_actions)
+        pending_review = int(report.human_review_summary.get("pending_count", 0) or 0)
+        if pending_review and not any("human review" in str(item).lower() for item in key_risks):
+            key_risks = [report.key_risks[0], *key_risks] if report.key_risks else key_risks
+        if pending_review and not any("human-review" in str(item).lower() or "human review" in str(item).lower() for item in remediation_actions):
+            remediation_actions = [report.remediation_actions[0], *remediation_actions] if report.remediation_actions else remediation_actions
+        executive_summary = response.get("executive_summary", report.executive_summary)
+        if pending_review and "human review" not in executive_summary.lower():
+            executive_summary = f"{executive_summary} {pending_review} classification decisions remain pending human review."
+        return (
+            report.model_copy(
+                update={
+                    "executive_summary": executive_summary,
+                    "key_risks": key_risks,
+                    "remediation_actions": remediation_actions,
+                }
+            ),
+            response,
         )

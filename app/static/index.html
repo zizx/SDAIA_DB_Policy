@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>PDDB Compliance</title>
-    <link rel="stylesheet" href="/static/styles.css?v=260502-1" />
+    <link rel="stylesheet" href="/static/styles.css?v=260502-15" />
   </head>
   <body>
     <div class="app-shell">
@@ -22,7 +22,7 @@
           <button class="nav-item" data-tab="findings">Findings</button>
           <button class="nav-item" data-tab="report">Report</button>
           <button class="nav-item" data-tab="masking">Masking</button>
-          <button class="nav-item" data-tab="debug">Agent Trace</button>
+          <button class="nav-item" data-tab="debug">Review & Trace</button>
         </nav>
         <div class="sidebar-footer">
           <span class="status-dot" id="apiDot"></span>
@@ -37,7 +37,6 @@
             <h1>Compliance scan workspace</h1>
           </div>
           <div class="topbar-actions">
-            <a class="ghost-button" href="/docs" target="_blank" rel="noreferrer">API Docs</a>
             <button class="ghost-button" id="loadLatestScanButton" type="button">Load Latest Run</button>
             <button class="primary-button" id="startScanButton">Start Scan</button>
           </div>
@@ -78,7 +77,6 @@
               <label>
                 Database
                 <select id="databaseSelect" name="database">
-                  <option value="demo_northwind">Demo Northwind</option>
                   <option value="northwind">PostgreSQL Northwind</option>
                 </select>
               </label>
@@ -96,12 +94,39 @@
                 </select>
               </label>
               <label>
-                Sample Size
+                <span class="field-title">
+                  Sample Size
+                  <button class="help-tip" type="button" aria-label="Sample size explanation" title="Number of example values read per column for profiling. Five keeps the demo fast while giving agents enough evidence to detect names, phones, addresses, dates, and free-text risk.">!</button>
+                </span>
                 <input id="sampleSizeInput" name="sample_size" type="number" min="1" max="50" value="5" />
+              </label>
+              <label>
+                <span class="field-title">Privacy Mode</span>
+                <select id="privacyModeSelect" name="privacy_mode">
+                  <option value="external_llm_limited">External LLM Limited</option>
+                  <option value="external_llm_redacted">External LLM Redacted</option>
+                  <option value="local_only">Local Only</option>
+                </select>
+                <span class="privacy-help">
+                  <span>External limited <button class="help-tip" type="button" aria-label="External LLM limited explanation" title="Allows selected schema metadata, deterministic signals, and a small sample set to be sent to the configured external LLM provider. Best for agent reasoning, but least private.">!</button></span>
+                  <span>External redacted <button class="help-tip" type="button" aria-label="External LLM redacted explanation" title="Uses the external LLM but redacts or minimizes sample values before persistence/provider use where supported. Safer for demos with realistic data.">!</button></span>
+                  <span>Local only <button class="help-tip" type="button" aria-label="Local only explanation" title="Does not send sample values to an external LLM. The workflow uses local deterministic tools and safe fallbacks, so AI reasoning may be limited.">!</button></span>
+                </span>
+              </label>
+              <label>
+                <span class="field-title">
+                  LLM Model
+                  <button class="help-tip" type="button" aria-label="LLM model explanation" title="Selects the external model used by this scan's LangGraph AI agents. The model must be fast and reliable at schema-valid JSON, not only strong at open-ended chat.">!</button>
+                </span>
+                <select id="llmModelSelect" name="llm_model">
+                  <option value="inclusionai/ling-2.6-1t:free">InclusionAI Ling 2.6 1T Free</option>
+                  <option value="openai/gpt-4o-mini">OpenAI GPT-4o Mini</option>
+                </select>
               </label>
               <label class="switch-row">
                 <span>
                   Masking Preview
+                  <button class="help-tip" type="button" aria-label="Masking preview explanation" title="Generates report-only before/after examples for recommended masking actions. It does not write to the database.">!</button>
                   <small>Generate before/after examples</small>
                 </span>
                 <input id="maskingPreviewInput" type="checkbox" checked />
@@ -109,8 +134,10 @@
               <div class="db-notice" id="aiNotice"></div>
               <div class="form-actions">
                 <button class="primary-button" type="submit">Run Scan</button>
-                <button class="ghost-button" type="button" id="loadDemoButton">Load Demo</button>
-                <button class="ghost-button" type="button" id="resetPolicyCacheButton">Reset Policy Cache</button>
+                <span class="button-with-help">
+                  <button class="ghost-button" type="button" id="resetPolicyCacheButton">Reset Policy Cache</button>
+                  <button class="help-tip" type="button" aria-label="Reset policy cache explanation" title="Clears cached AI-generated policy rule packs. The next scan will make the policy agent call the LLM again instead of reusing a validated cached policy extraction.">!</button>
+                </span>
               </div>
             </form>
 
@@ -138,7 +165,7 @@
             <h2>Live Agent Workflow</h2>
             <span id="workflowCount">0/5 complete</span>
           </div>
-          <div class="workflow-grid" id="workflowGrid"></div>
+          <div class="workflow-flow" id="workflowGrid"></div>
           <div class="agent-detail-panel" id="agentDetailPanel"></div>
         </section>
 
@@ -253,17 +280,19 @@
 
         <section class="tab-panel" id="tab-debug">
           <div class="section-heading">
-            <h2>Agent Trace</h2>
-            <span class="muted-text">Replay is available after a prompt, policy, or human-review change.</span>
+            <h2>Review & Agent Trace</h2>
+            <span class="muted-text">Resolve human-review items first; agent behavior, handoffs, prompts, and tool traces are logged below.</span>
           </div>
           <div class="trace-summary" id="traceSummary"></div>
           <div class="comparison-panel" id="comparisonPanel"></div>
+          <div class="debug-record" id="reviewQueue"></div>
           <div class="debug-list" id="debugList"></div>
         </section>
       </main>
     </div>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
-    <script src="/static/app.js?v=260502-1"></script>
+    <div class="help-popover" id="helpPopover" role="tooltip" aria-hidden="true"></div>
+    <script src="/static/app.js?v=260502-15"></script>
   </body>
 </html>

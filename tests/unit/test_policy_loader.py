@@ -195,6 +195,59 @@ class PolicyLoaderTests(unittest.TestCase):
         data_type_rule = next(rule for rule in policy.detection_rules if rule.name == "data_type_image")
         self.assertIsNone(data_type_rule.pattern)
 
+    def test_policy_rule_agent_repairs_common_full_pack_shape_drift(self):
+        generated_pack = load_policy_pack("saudi_pdpl_default").model_dump(mode="json")
+        generated_pack["policy_version"] = "shape-drift-agent-pack"
+        generated_pack["data_categories"][1]["regex_rules"] = [
+            *generated_pack["data_categories"][1]["regex_rules"],
+            "phone_drift",
+        ]
+        generated_pack["detection_rules"].append(
+            {
+                "name": "phone_drift",
+                "detector_type": "regex_rule",
+                "regex_pattern": "\\+?[0-9][0-9 .()/-]{6,}",
+                "keyword": "phone",
+                "category": "contact_data",
+                "confidence_score": 88,
+                "case_sensitive": False,
+                "rationale": "Phone values are contact data.",
+            }
+        )
+
+        class ShapeDriftLLMClient:
+            class Config:
+                provider = "openrouter"
+                model = "fake-policy-model"
+                timeout_seconds = 120
+
+            config = Config()
+            available = True
+
+            def request_json(self, **kwargs):
+                return {
+                    "policy_rule_pack": generated_pack,
+                    "policy_interpretation": "Generated a pack with common LLM field aliases.",
+                    "risk_focus": ["contact data"],
+                    "feasibility_notes": ["Shape drift should be repaired before validation."],
+                }
+
+        policy, debug = PolicyRuleEngineeringAgent(ShapeDriftLLMClient()).run(
+            "scan-1",
+            "saudi_pdpl_default",
+        )
+
+        rule = next(rule for rule in policy.detection_rules if rule.name == "phone_drift")
+        self.assertEqual(rule.type, "regex")
+        self.assertEqual(rule.pattern, "\\+?[0-9][0-9 .()/-]{6,}")
+        self.assertEqual(rule.keywords, ["phone"])
+        self.assertEqual(rule.data_category, "contact_data")
+        self.assertEqual(rule.confidence, 0.88)
+        self.assertFalse(debug.fallback_used)
+        self.assertEqual(debug.output["generation_mode"], "llm_generated_validated")
+        self.assertTrue(any("detector_type" in note for note in debug.output["normalization_notes"]))
+        self.assertTrue(any("unsupported field case_sensitive" in note for note in debug.output["normalization_notes"]))
+
     def test_policy_rule_agent_builds_pack_from_rule_extraction(self):
         class ExtractionLLMClient:
             class Config:

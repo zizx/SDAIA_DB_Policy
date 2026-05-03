@@ -64,3 +64,24 @@ local deterministic scans.
 ## Current Scope
 
 The code includes deterministic fallbacks so the workflow can run without an LLM during development. LangGraph is used when installed; otherwise the same node sequence runs directly.
+
+## Multi-Agent Demo Mode
+
+The workflow now exposes a LangGraph multi-agent control plane with explicit agent,
+validator, critic, repair, and human-review gate nodes. Deterministic database and
+validation services are available as safe tools, while AI agents remain bounded by
+structured schemas and validation gates.
+
+Useful trace endpoints:
+
+- `GET /scans/{scan_id}/branch-decisions`
+- `GET /scans/{scan_id}/tool-calls`
+- `GET /scans/{scan_id}/review-items`
+- `POST /scans/{scan_id}/resume`
+- `GET /prompts`
+- `POST /prompts/compare`
+
+Each run writes iteration artifacts under `.data/runs/{scan_id}/`, including branch
+decisions, tool calls, validation events, prompt evaluation summary, and improvement
+recommendations. Scan setup supports `privacy_mode`: `local_only`,
+`external_llm_limited`, or `external_llm_redacted`.

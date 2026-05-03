@@ -99,8 +99,14 @@ class WorkflowIntegrationTests(unittest.TestCase):
 
         workflow._attach_agent_warning(event, debug)
 
-        self.assertEqual(event.warnings, ["LLM output was rejected; validated fallback output was used."])
-        self.assertNotIn("validation errors", event.warnings[0])
+        self.assertEqual(
+            event.warnings,
+            [
+                "LLM call failed: 48 validation errors for PolicyRulePack "
+                "detection_rules.0.pattern Field required Validated fallback output was used."
+            ],
+        )
+        self.assertIn("LLM call failed", event.warnings[0])
 
     def test_persisted_passed_policy_validation_warning_is_sanitized_for_api(self):
         warning = "48 validation errors for PolicyRulePack detection_rules.0.pattern Field required"

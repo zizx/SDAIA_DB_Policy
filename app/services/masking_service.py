@@ -54,8 +54,17 @@ class MaskingService:
             action = recommendation.action if recommendation else MaskingAction.HUMAN_REVIEW
             method = recommendation.method if recommendation else "manual review required"
             reason = recommendation.reason if recommendation else result.reason
+            if result.category in {
+                ClassificationCategory.NON_PERSONAL,
+                ClassificationCategory.BUSINESS_IDENTIFIER,
+            }:
+                action = MaskingAction.PRESERVE
+                method = "leave unchanged"
+                reason = "Non-personal and operational business identifier data is preserved by default."
             if result.category == ClassificationCategory.UNKNOWN:
                 action = MaskingAction.HUMAN_REVIEW
+                method = "manual review required"
+                reason = "Unknown classification requires human review before masking decision."
             sample = profile.sample_values[0] if profile and profile.sample_values else None
             plan.append(
                 MaskingPlanItem(
@@ -70,4 +79,3 @@ class MaskingService:
                 )
             )
         return plan
-

@@ -7,6 +7,8 @@ dependencies = [
   "fastapi>=0.110",
   "uvicorn[standard]>=0.27",
   "pydantic>=2.6",
+  "langchain>=0.3",
+  "langchain-openai>=0.2",
   "langgraph>=0.2",
   "psycopg[binary]>=3.1",
   "pyyaml>=6.0",
@@ -21,4 +23,3 @@ test = [
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
-

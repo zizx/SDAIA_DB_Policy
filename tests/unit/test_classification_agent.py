@@ -27,12 +27,17 @@ class ClassificationAgentTests(unittest.TestCase):
                 self.profile("Orders", "ShipAddress", samples=["Obere Str. 57"]),
                 self.profile("Products", "ProductName", samples=["Chai"]),
                 self.profile("Categories", "CategoryName", samples=["Beverages"]),
+                self.profile("Categories", "Description", data_type="text", samples=["Soft drinks, coffees, teas"]),
+                self.profile("Categories", "Picture", data_type="bytea", samples=["b''"]),
+                self.profile("Order Details", "UnitPrice", data_type="numeric", samples=[18.0]),
+                self.profile("Customers", "CompanyName", samples=["Around the Horn"]),
             ],
             policy,
         )
 
         results, _ = PersonalDataClassificationAgent().run("scan-1", profiles, policy)
         categories = {result.identifier: result.category for result in results}
+        review_flags = {result.identifier: result.requires_human_review for result in results}
 
         self.assertEqual(categories["Orders.OrderID"], ClassificationCategory.BUSINESS_IDENTIFIER)
         self.assertEqual(categories["Products.ProductID"], ClassificationCategory.BUSINESS_IDENTIFIER)
@@ -49,6 +54,12 @@ class ClassificationAgentTests(unittest.TestCase):
         self.assertEqual(categories["Orders.ShipAddress"], ClassificationCategory.ADDRESS_LOCATION_DATA)
         self.assertEqual(categories["Products.ProductName"], ClassificationCategory.NON_PERSONAL)
         self.assertEqual(categories["Categories.CategoryName"], ClassificationCategory.NON_PERSONAL)
+        self.assertEqual(categories["Categories.Description"], ClassificationCategory.NON_PERSONAL)
+        self.assertEqual(categories["Categories.Picture"], ClassificationCategory.NON_PERSONAL)
+        self.assertEqual(categories["Order Details.UnitPrice"], ClassificationCategory.NON_PERSONAL)
+        self.assertEqual(categories["Customers.CompanyName"], ClassificationCategory.BUSINESS_IDENTIFIER)
+        self.assertFalse(review_flags["Categories.Description"])
+        self.assertFalse(review_flags["Order Details.UnitPrice"])
 
     def profile(
         self,

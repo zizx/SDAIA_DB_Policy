@@ -37,6 +37,24 @@ class TimeoutLLMClient(FakeLLMClient):
         raise LLMUnavailable("LLM request exceeded 25s hard deadline")
 
 
+class MissingReasonLLMClient(FakeLLMClient):
+    def request_json(self, **kwargs):
+        return {
+            "classifications": [
+                {
+                    "table": "Orders",
+                    "column": "ShipName",
+                    "category": "direct_identifier",
+                    "personal_data": True,
+                    "sensitivity": "high",
+                    "confidence": 0.91,
+                    "evidence": {"source": "fake_llm"},
+                    "requires_human_review": False,
+                }
+            ]
+        }
+
+
 class LLMAgentPathTests(unittest.TestCase):
     def test_classification_agent_merges_llm_review_result(self):
         policy = load_policy_pack()
@@ -87,6 +105,29 @@ class LLMAgentPathTests(unittest.TestCase):
         self.assertIn("25s hard deadline", debug.error)
         self.assertIn("Fallback reason", [turn["title"] for turn in debug.conversation])
         self.assertIn("fallback", debug.product_assessment["efficiency"].lower())
+
+    def test_classification_agent_repairs_missing_llm_reason(self):
+        policy = load_policy_pack()
+        profiles = [
+            ColumnProfile(
+                table="Orders",
+                column="ShipName",
+                data_type="varchar",
+                is_nullable=True,
+                row_count=830,
+                sample_values=["Maria Anders"],
+            )
+        ]
+
+        results, debug = PersonalDataClassificationAgent(MissingReasonLLMClient()).run(
+            "scan-1", profiles, policy
+        )
+
+        self.assertEqual(results[0].category, ClassificationCategory.DIRECT_IDENTIFIER)
+        self.assertTrue(results[0].requires_human_review)
+        self.assertIn("LLM omitted reason", results[0].reason)
+        self.assertFalse(debug.fallback_used)
+        self.assertIn("Filled missing reason", " ".join(debug.output["llm_normalization_notes"]))
 
 
 if __name__ == "__main__":

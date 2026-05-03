@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
-from app.services.llm_client import LLMClient
+from app.services.model_factory import llm_status
 from app.services.policy_rule_cache import policy_rule_cache
 
 
@@ -11,7 +11,7 @@ router = APIRouter(prefix="/ai", tags=["ai"])
 
 @router.get("/status")
 def ai_status() -> dict:
-    status = LLMClient().status()
+    status = llm_status()
     status["policy_cache_entries"] = policy_rule_cache.count()
     return status
 

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime, timezone
+import os
 from typing import Callable
 from uuid import uuid4
 
@@ -8,12 +10,27 @@ from app.agents.classification_agent import PersonalDataClassificationAgent
 from app.agents.compliance_scoring_agent import ComplianceRiskScoringAgent
 from app.agents.policy_rule_agent import PolicyRuleEngineeringAgent
 from app.agents.remediation_reporting_agent import RemediationMaskingReportingAgent
+from app.schemas.classification import ClassificationCategory, ClassificationResult
 from app.schemas.common import ValidationStatus, WorkflowStatus
-from app.schemas.debug import DebugRecord, TimelineEvent
+from app.schemas.debug import (
+    BranchDecision,
+    BranchDecisionValue,
+    DebugRecord,
+    ReviewItem,
+    TimelineEvent,
+    ToolCallRecord,
+    ValidationEvent,
+)
 from app.schemas.scan import SUPPORTED_PURPOSES, ScanRequest, ScanState
-from app.services.demo_profiler import DemoNorthwindProfiler
+from app.services.artifact_writer import artifact_writer
+from app.services.db_adapters import DatabaseAdapterRegistry
+from app.services.model_factory import create_langchain_agent
+from app.services.agent_trace import assessment, elapsed_ms, llm_conversation, llm_metrics, start_timer
+from app.services.llm_client import LLMClient, LLMUnavailable
+from app.services.prompt_loader import active_prompt_version, load_prompt
 from app.services.schema_profiler import DatabaseProfiler
 from app.workflows.validators import (
+    ValidationError,
     validate_classifications,
     validate_findings,
     validate_masking_plan,
@@ -22,18 +39,34 @@ from app.workflows.validators import (
 
 WORKFLOW_STEPS = [
     ("Policy Rule Engineering Agent", "agent"),
-    ("Database Profiling Service", "service"),
+    ("Policy Validation Gate", "validator"),
+    ("Database Discovery Agent", "agent"),
     ("Personal Data Classification Agent", "agent"),
+    ("Classification Validation Gate", "validator"),
+    ("Classification Critic Agent", "critic"),
+    ("Classification Repair Agent", "repair"),
+    ("Human Review Gate", "human_review"),
     ("Compliance & Risk Scoring Agent", "agent"),
-    ("Remediation, Masking & Reporting Agent", "agent"),
+    ("Scoring Validation Gate", "validator"),
+    ("Remediation & Masking Agent", "agent"),
+    ("Masking Validation Gate", "validator"),
+    ("Report Agent", "agent"),
 ]
 
 WORKFLOW_TASKS = {
     "Policy Rule Engineering Agent": "Deriving policy rules from source policy",
-    "Database Profiling Service": "Profiling PostgreSQL schema and samples",
+    "Policy Validation Gate": "Validating policy output and route",
+    "Database Discovery Agent": "Using safe tools to profile schema and samples",
     "Personal Data Classification Agent": "Classifying column profiles",
+    "Classification Validation Gate": "Checking classification schema and known columns",
+    "Classification Critic Agent": "Critiquing classification confidence and evidence",
+    "Classification Repair Agent": "Repairing invalid classification output",
+    "Human Review Gate": "Creating review items for unresolved classifications",
     "Compliance & Risk Scoring Agent": "Scoring compliance risk",
-    "Remediation, Masking & Reporting Agent": "Generating masking plan, preview, and report",
+    "Scoring Validation Gate": "Validating findings and scores",
+    "Remediation & Masking Agent": "Generating remediation and masking preview",
+    "Masking Validation Gate": "Validating masking safety",
+    "Report Agent": "Finalizing report and run artifacts",
 }
 
 
@@ -45,12 +78,15 @@ class ComplianceWorkflow:
         classification_agent: PersonalDataClassificationAgent | None = None,
         scoring_agent: ComplianceRiskScoringAgent | None = None,
         reporting_agent: RemediationMaskingReportingAgent | None = None,
+        llm_client: LLMClient | None = None,
     ) -> None:
+        self.llm_client = llm_client or LLMClient()
         self.profiler = profiler or DatabaseProfiler()
-        self.policy_agent = policy_agent or PolicyRuleEngineeringAgent()
-        self.classification_agent = classification_agent or PersonalDataClassificationAgent()
-        self.scoring_agent = scoring_agent or ComplianceRiskScoringAgent()
-        self.reporting_agent = reporting_agent or RemediationMaskingReportingAgent()
+        self.db_adapters = DatabaseAdapterRegistry(self.profiler)
+        self.policy_agent = policy_agent or PolicyRuleEngineeringAgent(llm_client=self.llm_client)
+        self.classification_agent = classification_agent or PersonalDataClassificationAgent(llm_client=self.llm_client)
+        self.scoring_agent = scoring_agent or ComplianceRiskScoringAgent(llm_client=self.llm_client)
+        self.reporting_agent = reporting_agent or RemediationMaskingReportingAgent(llm_client=self.llm_client)
 
     def start(self, request: ScanRequest) -> ScanState:
         state = self.initialize(request)
@@ -59,11 +95,23 @@ class ComplianceWorkflow:
     def initialize(self, request: ScanRequest) -> ScanState:
         if request.purpose not in SUPPORTED_PURPOSES:
             raise ValueError(f"Unsupported purpose: {request.purpose}")
+        prompt_versions = {
+            "policy_rule_agent": active_prompt_version("policy_rule_agent", "policy_rule_agent_v1.0"),
+            "database_discovery_agent": active_prompt_version("database_discovery_agent", "database_discovery_agent_v1.0"),
+            "classification_agent": active_prompt_version("classification_agent", "classification_agent_v1.0"),
+            "classification_critic_agent": active_prompt_version("classification_critic_agent", "classification_critic_agent_v1.0"),
+            "classification_repair_agent": active_prompt_version("classification_repair_agent", "classification_repair_agent_v1.0"),
+            "compliance_scoring_agent": active_prompt_version("compliance_scoring_agent", "compliance_scoring_agent_v1.0"),
+            "remediation_reporting_agent": active_prompt_version("remediation_reporting_agent", "remediation_reporting_agent_v1.0"),
+        }
         return ScanState(
             scan_id=str(uuid4()),
+            status="initialized",
             policy_source={"policy_id": request.policy},
             purpose=request.purpose,
+            privacy_mode=request.privacy_mode,
             scan_config=request.model_dump(mode="json"),
+            prompt_versions=prompt_versions,
             agent_timeline=[
                 TimelineEvent(
                     name=name,
@@ -80,6 +128,7 @@ class ComplianceWorkflow:
         state: ScanState,
         on_update: Callable[[ScanState], None] | None = None,
     ) -> ScanState:
+        state.status = "running"
         if self._langgraph_available():
             return self._run_langgraph(state, on_update=on_update)
         return self._run_direct(state, on_update=on_update)
@@ -119,23 +168,69 @@ class ComplianceWorkflow:
             return node
 
         graph = StateGraph(dict)
-        graph.add_node("policy", make_node(self._run_policy_node, "Policy Rule Engineering Agent"))
-        graph.add_node("profile", make_node(self._run_database_profile_node, "Database Profiling Service"))
-        graph.add_node("classification", make_node(self._run_classification_node, "Personal Data Classification Agent"))
-        graph.add_node("scoring", make_node(self._run_scoring_node, "Compliance & Risk Scoring Agent"))
-        graph.add_node("reporting", make_node(self._run_reporting_node, "Remediation, Masking & Reporting Agent"))
-        graph.set_entry_point("policy")
-        graph.add_edge("policy", "profile")
-        graph.add_edge("profile", "classification")
-        graph.add_edge("classification", "scoring")
-        graph.add_edge("scoring", "reporting")
-        graph.add_edge("reporting", END)
+        graph.add_node("policy_agent", make_node(self._run_policy_node, "Policy Rule Engineering Agent"))
+        graph.add_node("policy_validator", make_node(self._validate_policy_node, "Policy Validation Gate"))
+        graph.add_node("database_discovery", make_node(self._run_database_discovery_node, "Database Discovery Agent"))
+        graph.add_node("classification_agent", make_node(self._run_classification_node, "Personal Data Classification Agent"))
+        graph.add_node("classification_validator", make_node(self._validate_classification_node, "Classification Validation Gate"))
+        graph.add_node("classification_repair", make_node(self._run_classification_repair_node, "Classification Repair Agent"))
+        graph.add_node("classification_critic", make_node(self._run_classification_critic_node, "Classification Critic Agent"))
+        graph.add_node("human_review", make_node(self._run_human_review_node, "Human Review Gate"))
+        graph.add_node("scoring_agent", make_node(self._run_scoring_node, "Compliance & Risk Scoring Agent"))
+        graph.add_node("scoring_validator", make_node(self._validate_scoring_node, "Scoring Validation Gate"))
+        graph.add_node("remediation_agent", make_node(self._run_remediation_node, "Remediation & Masking Agent"))
+        graph.add_node("masking_validator", make_node(self._validate_masking_node, "Masking Validation Gate"))
+        graph.add_node("report_agent", make_node(self._run_report_node, "Report Agent"))
+        graph.set_entry_point("policy_agent")
+        graph.add_edge("policy_agent", "policy_validator")
+        graph.add_edge("policy_validator", "database_discovery")
+        graph.add_edge("database_discovery", "classification_agent")
+        graph.add_edge("classification_agent", "classification_validator")
+        graph.add_conditional_edges(
+            "classification_validator",
+            self._route_classification_validation,
+            {
+                "valid": "classification_critic",
+                "repair": "classification_repair",
+                "fail": END,
+            },
+        )
+        graph.add_edge("classification_repair", "classification_validator")
+        graph.add_conditional_edges(
+            "classification_critic",
+            self._route_classification_critic,
+            {
+                "human_review": "human_review",
+                "scoring": "scoring_agent",
+            },
+        )
+        graph.add_edge("human_review", "scoring_agent")
+        graph.add_edge("scoring_agent", "scoring_validator")
+        graph.add_conditional_edges(
+            "scoring_validator",
+            self._route_scoring_validation,
+            {
+                "valid": "remediation_agent",
+                "fail": END,
+            },
+        )
+        graph.add_edge("remediation_agent", "masking_validator")
+        graph.add_conditional_edges(
+            "masking_validator",
+            self._route_masking_validation,
+            {
+                "valid": "report_agent",
+                "fail": END,
+            },
+        )
+        graph.add_edge("report_agent", END)
         app = graph.compile()
         try:
             final_state = app.invoke(state.model_dump(mode="python"))
             return ScanState.model_validate(final_state)
         except Exception as exc:
             latest_state.errors.append(str(exc))
+            latest_state.status = "failed"
             self._mark_current_failed(latest_state, str(exc))
             if on_update:
                 on_update(latest_state)
@@ -146,36 +241,31 @@ class ComplianceWorkflow:
         state: ScanState,
         on_update: Callable[[ScanState], None] | None = None,
     ) -> ScanState:
+        steps = [
+            ("Policy Rule Engineering Agent", self._run_policy_node),
+            ("Policy Validation Gate", self._validate_policy_node),
+            ("Database Discovery Agent", self._run_database_discovery_node),
+            ("Personal Data Classification Agent", self._run_classification_node),
+            ("Classification Validation Gate", self._validate_classification_node),
+            ("Classification Critic Agent", self._run_classification_critic_node),
+            ("Human Review Gate", self._run_human_review_node),
+            ("Compliance & Risk Scoring Agent", self._run_scoring_node),
+            ("Scoring Validation Gate", self._validate_scoring_node),
+            ("Remediation & Masking Agent", self._run_remediation_node),
+            ("Masking Validation Gate", self._validate_masking_node),
+            ("Report Agent", self._run_report_node),
+        ]
         try:
-            self._run_policy_node(state)
-            if on_update:
-                on_update(state)
-            self._mark_step_started(state, "Database Profiling Service")
-            if on_update:
-                on_update(state)
-            self._run_database_profile_node(state)
-            if on_update:
-                on_update(state)
-            self._mark_step_started(state, "Personal Data Classification Agent")
-            if on_update:
-                on_update(state)
-            self._run_classification_node(state)
-            if on_update:
-                on_update(state)
-            self._mark_step_started(state, "Compliance & Risk Scoring Agent")
-            if on_update:
-                on_update(state)
-            self._run_scoring_node(state)
-            if on_update:
-                on_update(state)
-            self._mark_step_started(state, "Remediation, Masking & Reporting Agent")
-            if on_update:
-                on_update(state)
-            self._run_reporting_node(state)
-            if on_update:
-                on_update(state)
+            for step_name, handler in steps:
+                self._mark_step_started(state, step_name)
+                handler(state)
+                if on_update:
+                    on_update(state)
+                if state.status == "failed":
+                    break
         except Exception as exc:
             state.errors.append(str(exc))
+            state.status = "failed"
             self._mark_current_failed(state, str(exc))
             if on_update:
                 on_update(state)
@@ -183,120 +273,677 @@ class ComplianceWorkflow:
 
     def _run_policy_node(self, state: ScanState) -> None:
         event = self._begin(state, "Policy Rule Engineering Agent", "Deriving policy rules from source policy")
+        self._prepare_create_agent(state, "Policy Rule Engineering Agent", "policy_rule_agent")
         policy, debug = self.policy_agent.run(state.scan_id, state.policy_source["policy_id"])
         state.policy_rule_pack = policy
         state.debug_records.append(debug)
+        self._record_tool(
+            state,
+            "Policy Rule Engineering Agent",
+            "load_default_policy_pack_tool",
+            {"policy_id": state.policy_source["policy_id"]},
+            {"policy_name": policy.policy_name, "policy_version": policy.policy_version},
+        )
         self._attach_agent_warning(event, debug)
         self._complete(event, f"Prepared {policy.policy_name} {policy.policy_version}")
+        self._branch(state, event.name, BranchDecisionValue.VALID, "Policy Validation Gate", "Policy pack generated or loaded.")
 
-    def _run_database_profile_node(self, state: ScanState) -> None:
-        event = self._begin(state, "Database Profiling Service", "Profiling PostgreSQL schema and samples")
-        assert state.policy_rule_pack is not None
-        profiler = (
-            DemoNorthwindProfiler()
-            if state.scan_config.get("demo_mode") or state.scan_config.get("database") == "demo_northwind"
-            else self.profiler
+    def _validate_policy_node(self, state: ScanState) -> None:
+        event = self._begin(state, "Policy Validation Gate", "Validating policy output and route")
+        errors = []
+        if state.policy_rule_pack is None:
+            errors.append("Missing policy rule pack.")
+        self._validation_event(
+            state,
+            event.name,
+            "validate_policy_pack_tool",
+            ValidationStatus.FAILED if errors else ValidationStatus.PASSED,
+            errors,
+            next_route="safe_stop" if errors else "database_discovery",
         )
-        event.current_task = (
-            "Profiling demo Northwind schema and samples"
-            if profiler.__class__.__name__ == "DemoNorthwindProfiler"
-            else event.current_task
+        if errors:
+            state.errors.extend(errors)
+            state.status = "failed"
+            self._complete_failed(event, "; ".join(errors))
+            self._branch(state, event.name, BranchDecisionValue.SAFE_STOP, "END", "; ".join(errors))
+            return
+        self._record_tool(
+            state,
+            event.name,
+            "validate_policy_pack_tool",
+            {"policy_id": state.policy_source.get("policy_id")},
+            {"valid": True},
+        )
+        self._complete(event, "Policy validation passed")
+        self._branch(state, event.name, BranchDecisionValue.VALID, "Database Discovery Agent", "Policy validation passed.")
+
+    def _run_database_discovery_node(self, state: ScanState) -> None:
+        event = self._begin(state, "Database Discovery Agent", "Using safe tools to profile schema and samples")
+        assert state.policy_rule_pack is not None
+        self._prepare_create_agent(state, event.name, "database_discovery_agent")
+        adapter = self.db_adapters.get(
+            state.scan_config.get("database", "northwind"),
+            bool(state.scan_config.get("demo_mode")),
         )
         try:
-            profiles = profiler.profile(
+            profiles = adapter.profile(
                 state.policy_rule_pack,
                 sample_size=int(state.scan_config.get("sample_size", 5)),
             )
         except Exception as exc:
-            state.debug_records.append(
-                DebugRecord(
-                    scan_id=state.scan_id,
-                    agent_name="Database Profiling Service",
-                    prompt_version="deterministic_service_v1.0",
-                    model=profiler.__class__.__name__,
-                    input_summary={
-                        "database": state.scan_config.get("database"),
-                        "sample_size": state.scan_config.get("sample_size"),
-                        "demo_mode": state.scan_config.get("demo_mode", False),
-                        "policy_rules": len(state.policy_rule_pack.detection_rules),
-                    },
-                    output={},
-                    validation_status=ValidationStatus.FAILED,
-                    error=str(exc),
-                )
+            self._record_tool(
+                state,
+                event.name,
+                "profile_database_schema_tool",
+                {"database": state.scan_config.get("database")},
+                {},
+                ValidationStatus.FAILED,
+                str(exc),
             )
             raise
         state.column_profiles = profiles
         tables = sorted({profile.table for profile in profiles})
         signal_count = sum(len(profile.deterministic_signals) for profile in profiles)
+        signal_summary = self._deterministic_signal_summary(
+            state.policy_rule_pack,
+            profiles,
+        )
+        prompt_version = state.prompt_versions.get("database_discovery_agent", "database_discovery_agent_v1.0")
+        prompt_text = load_prompt(prompt_version) or ""
+        llm_attempted = False
+        llm_elapsed_ms = None
+        llm_error = None
+        llm_response = None
+        fallback_used = False
+        discovery_interpretation = self._local_discovery_interpretation(profiles, tables, signal_count)
+        discovery_deadline_seconds = int(os.getenv("PDDB_DISCOVERY_LLM_TIMEOUT_SECONDS", "60"))
+        if self.llm_client.available and state.privacy_mode.value != "local_only":
+            llm_attempted = True
+            timer = start_timer()
+            try:
+                response = self.llm_client.request_json(
+                    name="database_discovery_interpretation",
+                    system=(
+                        prompt_text
+                        + "\n"
+                        "Interpret the already-collected database discovery evidence for the next agent. "
+                        "Do not invent tables, columns, values, relationships, or SQL behavior. "
+                        "Return JSON only."
+                    ),
+                    payload={
+                        "database": state.scan_config.get("database"),
+                        "privacy_mode": state.privacy_mode.value,
+                        "sample_size": state.scan_config.get("sample_size"),
+                        "tables": tables,
+                        "column_count": len(profiles),
+                        "signal_count": signal_count,
+                        "policy_categories": [category.name for category in state.policy_rule_pack.data_categories],
+                        "profile_samples": self._discovery_profile_samples(profiles),
+                    },
+                    json_schema={
+                        "type": "object",
+                        "properties": {
+                            "discovery_summary": {"type": "string"},
+                            "classification_handoff": {"type": "array", "items": {"type": "string"}},
+                            "risk_focus_tables": {"type": "array", "items": {"type": "string"}},
+                            "evidence_gaps": {"type": "array", "items": {"type": "string"}},
+                        },
+                        "required": ["discovery_summary", "classification_handoff", "risk_focus_tables", "evidence_gaps"],
+                        "additionalProperties": False,
+                    },
+                    max_tokens=900,
+                    timeout_seconds=discovery_deadline_seconds,
+                )
+                llm_response = response
+                discovery_interpretation = {
+                    "discovery_summary": str(response.get("discovery_summary", discovery_interpretation["discovery_summary"])),
+                    "classification_handoff": [
+                        str(item) for item in response.get("classification_handoff", discovery_interpretation["classification_handoff"])[:8]
+                    ],
+                    "risk_focus_tables": [
+                        str(item) for item in response.get("risk_focus_tables", discovery_interpretation["risk_focus_tables"])[:8]
+                    ],
+                    "evidence_gaps": [
+                        str(item) for item in response.get("evidence_gaps", discovery_interpretation["evidence_gaps"])[:8]
+                    ],
+                }
+                llm_elapsed_ms = elapsed_ms(timer)
+            except LLMUnavailable as exc:
+                llm_elapsed_ms = elapsed_ms(timer) if "timer" in locals() else None
+                llm_error = str(exc)
+                fallback_used = True
+        self._record_tool(
+            state,
+            event.name,
+            "profile_database_schema_tool",
+            {
+                "database": state.scan_config.get("database"),
+                "sample_size": state.scan_config.get("sample_size"),
+                "adapter": adapter.adapter_id,
+            },
+            {"tables": len(tables), "column_profiles": len(profiles), "deterministic_signals": signal_count},
+        )
+        self._record_tool(
+            state,
+            event.name,
+            "run_deterministic_signals_tool",
+            {
+                "regex_rules": len(signal_summary["regex_rules_available"]),
+                "keyword_rules": len(signal_summary["keyword_rules_available"]),
+                "column_profiles": len(profiles),
+            },
+            signal_summary,
+        )
         state.debug_records.append(
             DebugRecord(
                 scan_id=state.scan_id,
-                agent_name="Database Profiling Service",
-                prompt_version="deterministic_service_v1.0",
-                model=profiler.__class__.__name__,
+                agent_name=event.name,
+                prompt_version=prompt_version,
+                model=self.llm_client.config.model if self.llm_client.available else adapter.__class__.__name__,
                 input_summary={
                     "database": state.scan_config.get("database"),
                     "sample_size": state.scan_config.get("sample_size"),
-                    "demo_mode": state.scan_config.get("demo_mode", False),
-                    "policy_rules": len(state.policy_rule_pack.detection_rules),
+                    "privacy_mode": state.privacy_mode.value,
+                    "llm_available": self.llm_client.available,
                 },
                 output={
                     "tables": tables,
                     "column_profiles": len(profiles),
                     "deterministic_signals": signal_count,
-                    "sample_columns": [
-                        {
-                            "table": profile.table,
-                            "column": profile.column,
-                            "signals": profile.deterministic_signals,
-                        }
-                        for profile in profiles[:8]
-                    ],
+                    "deterministic_signal_summary": signal_summary,
+                    "discovery_interpretation": discovery_interpretation,
+                    "llm_error": llm_error,
+                    "llm_response": llm_response,
                 },
+                conversation=llm_conversation(
+                    prompt_title="Database discovery prompt",
+                    prompt=prompt_text,
+                    payload_title="Schema profile summary sent for discovery interpretation",
+                    payload_summary={
+                        "tables": len(tables),
+                        "column_profiles": len(profiles),
+                        "deterministic_signals": signal_count,
+                        "profile_samples": min(len(profiles), 18),
+                        "privacy_mode": state.privacy_mode.value,
+                    },
+                    outcome=(
+                        "LLM discovery interpretation produced the classification handoff."
+                        if llm_attempted and not fallback_used
+                        else (
+                            "Safe DB profiling completed; local discovery interpretation was used after LLM fallback."
+                            if llm_attempted
+                            else "Safe DB profiling completed; local discovery interpretation was used."
+                        )
+                    ),
+                    error=llm_error,
+                ),
+                metrics={
+                    **llm_metrics(
+                        self.llm_client,
+                        attempted=llm_attempted,
+                        elapsed=llm_elapsed_ms,
+                        fallback_used=fallback_used,
+                        error=llm_error,
+                        deadline_seconds=discovery_deadline_seconds,
+                        submitted_items=min(len(profiles), 18) if llm_attempted else 0,
+                        eligible_items=len(profiles),
+                    ),
+                    "tools_available": ["profile_database_schema_tool", "run_deterministic_signals_tool"],
+                },
+                product_assessment=assessment(
+                    attempted=llm_attempted,
+                    fallback_used=fallback_used,
+                    error=llm_error,
+                    deterministic_quality="Safe DB profiling uses a read-only adapter, preserves schema/sample evidence, and never allows arbitrary SQL.",
+                ),
                 validation_status=ValidationStatus.PASSED,
+                fallback_used=fallback_used,
+                error=llm_error,
             )
         )
-        self._complete(event, f"Profiled {len(profiles)} columns")
+        self._attach_agent_warning(event, state.debug_records[-1])
+        self._complete(event, f"Profiled {len(profiles)} columns through {adapter.adapter_id}")
+        self._branch(state, event.name, BranchDecisionValue.VALID, "Personal Data Classification Agent", "Database discovery completed.")
+
+    def _deterministic_signal_summary(self, policy, profiles: list) -> dict:
+        regex_rules = [
+            {
+                "name": rule.name,
+                "category": rule.data_category,
+                "pattern": rule.pattern,
+                "confidence": rule.confidence,
+            }
+            for rule in policy.detection_rules
+            if rule.type == "regex" and rule.pattern
+        ]
+        keyword_rules = [
+            {
+                "name": rule.name,
+                "category": rule.data_category,
+                "keywords": rule.keywords[:8],
+                "confidence": rule.confidence,
+            }
+            for rule in policy.detection_rules
+            if rule.type == "keyword"
+        ]
+        signal_counts: Counter[str] = Counter()
+        regex_matches: Counter[str] = Counter()
+        keyword_matches: Counter[str] = Counter()
+        column_matches = []
+        for profile in profiles:
+            if not profile.deterministic_signals:
+                continue
+            signal_counts.update(profile.deterministic_signals)
+            regex_hits = [signal for signal in profile.deterministic_signals if signal.startswith("regex:")]
+            keyword_hits = [signal for signal in profile.deterministic_signals if signal.startswith("keyword:")]
+            regex_matches.update(signal.removeprefix("regex:") for signal in regex_hits)
+            keyword_matches.update(signal.split(":", 2)[1] for signal in keyword_hits if ":" in signal)
+            if len(column_matches) < 24:
+                column_matches.append(
+                    {
+                        "table": profile.table,
+                        "column": profile.column,
+                        "signals": profile.deterministic_signals[:8],
+                        "sample_count": len(profile.sample_values),
+                    }
+                )
+        return {
+            "regex_rules_available": regex_rules,
+            "keyword_rules_available": keyword_rules,
+            "regex_matches": dict(regex_matches),
+            "keyword_matches": dict(keyword_matches),
+            "top_signals": dict(signal_counts.most_common(20)),
+            "columns_with_signals": sum(1 for profile in profiles if profile.deterministic_signals),
+            "column_signal_examples": column_matches,
+        }
+
+    def _local_discovery_interpretation(
+        self,
+        profiles: list,
+        tables: list[str],
+        signal_count: int,
+    ) -> dict[str, list[str] | str]:
+        table_signal_counts = Counter(
+            profile.table
+            for profile in profiles
+            if profile.deterministic_signals
+            and not any("business_identifier" in signal for signal in profile.deterministic_signals)
+        )
+        focus_tables = [table for table, _ in table_signal_counts.most_common(6)]
+        review_candidates = [
+            profile.identifier
+            for profile in profiles
+            if not profile.sample_values or profile.deterministic_signals
+        ][:8]
+        return {
+            "discovery_summary": (
+                f"Profiled {len(tables)} tables and {len(profiles)} columns with {signal_count} policy/schema signals. "
+                "The handoff preserves schema evidence, sample availability, key hints, and deterministic policy signals for classification."
+            ),
+            "classification_handoff": [
+                "Classify direct identifiers, contact fields, addresses, dates, free text, images, employee identifiers, and business identifiers separately.",
+                "Use key metadata to distinguish operational IDs from employee/person identifiers.",
+                "Treat missing samples, unknown text columns, and conflicting signals as review candidates.",
+                *[f"Review evidence for {identifier}." for identifier in review_candidates[:5]],
+            ][:8],
+            "risk_focus_tables": focus_tables or tables[:6],
+            "evidence_gaps": [
+                f"{sum(1 for profile in profiles if not profile.sample_values)} columns have no sample values available.",
+                "Storage controls, retention rules, and access controls are not visible from schema profiling alone.",
+            ],
+        }
+
+    def _discovery_profile_samples(self, profiles: list) -> list[dict]:
+        selected = sorted(
+            profiles,
+            key=lambda profile: (
+                not bool(profile.deterministic_signals),
+                not profile.is_primary_key,
+                not profile.is_foreign_key,
+                profile.table,
+                profile.column,
+            ),
+        )[:18]
+        return [
+            {
+                "table": profile.table,
+                "column": profile.column,
+                "data_type": profile.data_type,
+                "nullable": profile.is_nullable,
+                "primary_key": profile.is_primary_key,
+                "foreign_key": profile.is_foreign_key,
+                "referenced_table": profile.referenced_table,
+                "row_count": profile.row_count,
+                "sample_count": len(profile.sample_values),
+                "sample_shapes": [self._sample_shape(value) for value in profile.sample_values[:3]],
+                "deterministic_signals": profile.deterministic_signals[:6],
+            }
+            for profile in selected
+        ]
+
+    def _sample_shape(self, value: object) -> dict[str, object]:
+        text = "" if value is None else str(value)
+        return {
+            "type": type(value).__name__,
+            "length": len(text),
+            "has_digits": any(char.isdigit() for char in text),
+            "has_at_symbol": "@" in text,
+            "has_whitespace": any(char.isspace() for char in text),
+        }
 
     def _run_classification_node(self, state: ScanState) -> None:
         event = self._begin(state, "Personal Data Classification Agent", "Classifying column profiles")
         assert state.policy_rule_pack is not None
+        self._prepare_create_agent(state, event.name, "classification_agent")
         results, debug = self.classification_agent.run(
             state.scan_id,
             state.column_profiles,
             state.policy_rule_pack,
         )
-        validate_classifications(state.column_profiles, results)
         state.classification_results = results
+        debug.prompt_version = state.prompt_versions.get("classification_agent", debug.prompt_version)
         state.debug_records.append(debug)
         self._attach_agent_warning(event, debug)
         self._complete(event, f"Classified {len(results)} columns")
+        self._branch(state, event.name, BranchDecisionValue.VALID, "Classification Validation Gate", "Classification output produced.")
+
+    def _validate_classification_node(self, state: ScanState) -> None:
+        event = self._begin(state, "Classification Validation Gate", "Checking classification schema and known columns")
+        errors: list[str] = []
+        try:
+            validate_classifications(state.column_profiles, state.classification_results)
+        except ValidationError as exc:
+            errors.append(str(exc))
+        attempts = state.validation_attempts.get(event.name, 0)
+        retry_available = bool(errors and attempts < 1)
+        state.validation_attempts[event.name] = attempts + (1 if errors else 0)
+        route = "classification_repair" if retry_available else ("safe_stop" if errors else "classification_critic")
+        self._validation_event(
+            state,
+            event.name,
+            "validate_classifications_tool",
+            ValidationStatus.FAILED if errors else ValidationStatus.PASSED,
+            errors,
+            retry_available=retry_available,
+            next_route=route,
+        )
+        if errors:
+            self._complete_failed(event, "; ".join(errors))
+            if not retry_available:
+                state.errors.extend(errors)
+                state.status = "failed"
+                self._branch(state, event.name, BranchDecisionValue.SAFE_STOP, "END", "; ".join(errors))
+            else:
+                self._branch(state, event.name, BranchDecisionValue.REPAIR, "Classification Repair Agent", "; ".join(errors))
+            return
+        self._record_tool(
+            state,
+            event.name,
+            "validate_classifications_tool",
+            {"profiles": len(state.column_profiles), "classifications": len(state.classification_results)},
+            {"valid": True},
+        )
+        self._complete(event, "Classification validation passed")
+        self._branch(state, event.name, BranchDecisionValue.VALID, "Classification Critic Agent", "Classification validation passed.")
+
+    def _run_classification_repair_node(self, state: ScanState) -> None:
+        event = self._begin(state, "Classification Repair Agent", "Repairing invalid classification output")
+        known = {profile.identifier: profile for profile in state.column_profiles}
+        existing = {result.identifier: result for result in state.classification_results if result.identifier in known}
+        for identifier, profile in known.items():
+            if identifier not in existing:
+                existing[identifier] = ClassificationResult(
+                    table=profile.table,
+                    column=profile.column,
+                    category=ClassificationCategory.UNKNOWN,
+                    personal_data=False,
+                    sensitivity="low",
+                    confidence=0.35,
+                    evidence={"repair": "missing classification filled by repair agent"},
+                    reason="Classification was missing or invalid and requires human review.",
+                    requires_human_review=True,
+                )
+        state.classification_results = [existing[key] for key in known]
+        debug = DebugRecord(
+            scan_id=state.scan_id,
+            agent_name=event.name,
+            prompt_version=state.prompt_versions.get("classification_repair_agent", "classification_repair_agent_v1.0"),
+            model="classification-repair-agent-v1",
+            input_summary={"profiles": len(state.column_profiles)},
+            output={"classifications": len(state.classification_results), "repair_strategy": "fill_missing_unknown"},
+            metrics={"tools_available": ["validate_classifications_tool"]},
+            validation_status=ValidationStatus.PASSED,
+        )
+        state.debug_records.append(debug)
+        self._complete(event, "Repaired classification set for validation retry")
+        self._branch(state, event.name, BranchDecisionValue.RETRY, "Classification Validation Gate", "Classification repair completed.")
+
+    def _run_classification_critic_node(self, state: ScanState) -> None:
+        event = self._begin(state, "Classification Critic Agent", "Critiquing classification confidence and evidence")
+        review_candidates = [
+            result for result in state.classification_results
+            if result.requires_human_review
+            or result.category == ClassificationCategory.UNKNOWN
+            or result.confidence < 0.90
+        ]
+        prompt_version = state.prompt_versions.get("classification_critic_agent", "classification_critic_agent_v1.0")
+        prompt_text = load_prompt(prompt_version) or ""
+        llm_attempted = False
+        llm_elapsed_ms = None
+        llm_error = None
+        llm_output: dict = {}
+        if self.llm_client.available and state.classification_results:
+            llm_attempted = True
+            timer = start_timer()
+            try:
+                llm_output = self.llm_client.request_json(
+                    name="classification_critic",
+                    system=(
+                        prompt_text
+                        + "\nReview classification quality for a Saudi PDPL database scan. "
+                        "Return JSON only. You may add review items, but you must not remove "
+                        "items that fail confidence, unknown-category, or validation guardrails."
+                    ),
+                    payload={
+                        "policy": state.policy_rule_pack.policy_name if state.policy_rule_pack else "unknown",
+                        "purpose": state.purpose,
+                        "classification_summary": dict(Counter(result.category.value for result in state.classification_results)),
+                        "guardrail_review_candidates": [
+                            {
+                                "identifier": result.identifier,
+                                "category": result.category.value,
+                                "confidence": result.confidence,
+                                "reason": result.reason,
+                                "requires_human_review": result.requires_human_review,
+                            }
+                            for result in review_candidates[:40]
+                        ],
+                    },
+                    json_schema={
+                        "type": "object",
+                        "properties": {
+                            "decision": {"type": "string"},
+                            "review_identifiers": {"type": "array", "items": {"type": "string"}},
+                            "rationale": {"type": "string"},
+                        },
+                        "required": ["decision", "review_identifiers", "rationale"],
+                        "additionalProperties": False,
+                    },
+                    max_tokens=1200,
+                )
+                known = {result.identifier: result for result in state.classification_results}
+                added = []
+                for identifier in llm_output.get("review_identifiers", []):
+                    if identifier not in known:
+                        raise LLMUnavailable(f"Critic invented column identifier: {identifier}")
+                    candidate = known[identifier]
+                    if candidate not in review_candidates:
+                        review_candidates.append(candidate)
+                        added.append(identifier)
+                llm_output["accepted_added_review_identifiers"] = added
+                llm_elapsed_ms = elapsed_ms(timer)
+            except LLMUnavailable as exc:
+                llm_elapsed_ms = elapsed_ms(timer) if "timer" in locals() else None
+                llm_error = str(exc)
+        event.critic_result = "human_review_required" if review_candidates else "pass"
+        debug = DebugRecord(
+            scan_id=state.scan_id,
+            agent_name=event.name,
+            prompt_version=prompt_version,
+            model=self.llm_client.config.model if self.llm_client.available else "classification-critic-agent-v1",
+            input_summary={
+                "classifications": len(state.classification_results),
+                "review_threshold": 0.90,
+                "llm_available": self.llm_client.available,
+            },
+            output={
+                "decision": event.critic_result,
+                "review_items": len(review_candidates),
+                "columns": [result.identifier for result in review_candidates[:20]],
+                "llm_error": llm_error,
+                "llm_output": llm_output,
+            },
+            conversation=llm_conversation(
+                prompt_title="Classification critic prompt",
+                prompt=prompt_text,
+                payload_title="Classification review candidates",
+                payload_summary={
+                    "classifications": len(state.classification_results),
+                    "guardrail_review_candidates": len(review_candidates),
+                    "category_counts": dict(Counter(result.category.value for result in state.classification_results)),
+                },
+                outcome=(
+                    "LLM critic output was merged with guardrail review candidates."
+                    if llm_attempted and not llm_error
+                    else "Guardrail critic route used for final output."
+                ),
+                error=llm_error,
+            ),
+            metrics={
+                **llm_metrics(
+                    self.llm_client,
+                    attempted=llm_attempted,
+                    elapsed=llm_elapsed_ms,
+                    fallback_used=bool(llm_error),
+                    error=llm_error,
+                    submitted_items=min(len(review_candidates), 40) if llm_attempted else 0,
+                    eligible_items=len(state.classification_results),
+                ),
+                "tools_available": ["validate_classifications_tool", "request_human_review_tool"],
+            },
+            product_assessment=assessment(
+                attempted=llm_attempted,
+                fallback_used=bool(llm_error),
+                error=llm_error,
+                deterministic_quality="Guardrails require review for unknown, low-confidence, or explicitly flagged classifications.",
+            ),
+            validation_status=ValidationStatus.PASSED,
+            fallback_used=bool(llm_error),
+            error=llm_error,
+        )
+        state.debug_records.append(debug)
+        self._attach_agent_warning(event, debug)
+        self._complete(event, f"Critic decision: {event.critic_result}")
+        target = "Human Review Gate" if review_candidates else "Compliance & Risk Scoring Agent"
+        decision = BranchDecisionValue.HUMAN_REVIEW if review_candidates else BranchDecisionValue.VALID
+        self._branch(state, event.name, decision, target, f"{len(review_candidates)} classifications require review.")
+
+    def _run_human_review_node(self, state: ScanState) -> None:
+        event = self._begin(state, "Human Review Gate", "Creating review items for unresolved classifications")
+        existing = {f"{item.table}.{item.column}" for item in state.pending_review_items if item.table and item.column}
+        created = 0
+        for result in state.classification_results:
+            if (
+                not result.requires_human_review
+                and result.category != ClassificationCategory.UNKNOWN
+                and result.confidence >= 0.90
+            ):
+                continue
+            if result.identifier in existing:
+                continue
+            state.pending_review_items.append(
+                ReviewItem(
+                    review_id=f"{state.scan_id}:{result.identifier}",
+                    scan_id=state.scan_id,
+                    review_type="classification",
+                    table=result.table,
+                    column=result.column,
+                    reason=result.reason,
+                    evidence=result.evidence,
+                    proposed_output=result.model_dump(mode="json"),
+                )
+            )
+            created += 1
+        event.human_review_status = "pending" if state.pending_review_items else "none"
+        self._record_tool(
+            state,
+            event.name,
+            "request_human_review_tool",
+            {"classification_results": len(state.classification_results)},
+            {"created": created, "pending": len(state.pending_review_items)},
+        )
+        state.debug_records.append(
+            DebugRecord(
+                scan_id=state.scan_id,
+                agent_name=event.name,
+                prompt_version="human_review_gate_v1.0",
+                model="human-review-router",
+                input_summary={"review_candidates": created},
+                output={"pending_review_items": len(state.pending_review_items)},
+                validation_status=ValidationStatus.PASSED,
+            )
+        )
+        self._complete(event, f"Created {created} review items")
+        self._branch(state, event.name, BranchDecisionValue.VALID, "Compliance & Risk Scoring Agent", "Review items recorded; scan continues with review flags.")
 
     def _run_scoring_node(self, state: ScanState) -> None:
         event = self._begin(state, "Compliance & Risk Scoring Agent", "Scoring compliance risk")
         assert state.policy_rule_pack is not None
+        self._prepare_create_agent(state, event.name, "compliance_scoring_agent")
         findings, scores, debug = self.scoring_agent.run(
             state.scan_id,
             state.classification_results,
             state.policy_rule_pack,
             state.purpose,
         )
-        validate_findings(state.column_profiles, findings, scores)
         state.compliance_results = findings
         state.risk_scores = scores
+        debug.prompt_version = state.prompt_versions.get("compliance_scoring_agent", debug.prompt_version)
         state.debug_records.append(debug)
         self._attach_agent_warning(event, debug)
         self._complete(event, f"Generated {len(findings)} findings; score {scores.overall_score}/100")
+        self._branch(state, event.name, BranchDecisionValue.VALID, "Scoring Validation Gate", "Scoring output produced.")
 
-    def _run_reporting_node(self, state: ScanState) -> None:
-        event = self._begin(
+    def _validate_scoring_node(self, state: ScanState) -> None:
+        event = self._begin(state, "Scoring Validation Gate", "Validating findings and scores")
+        errors: list[str] = []
+        try:
+            assert state.risk_scores is not None
+            validate_findings(state.column_profiles, state.compliance_results, state.risk_scores)
+        except Exception as exc:  # noqa: BLE001 - validation errors are routed through graph state.
+            errors.append(str(exc))
+        self._validation_event(
             state,
-            "Remediation, Masking & Reporting Agent",
-            "Generating masking plan, preview, and report",
+            event.name,
+            "validate_compliance_findings_tool",
+            ValidationStatus.FAILED if errors else ValidationStatus.PASSED,
+            errors,
+            next_route="safe_stop" if errors else "remediation_agent",
         )
+        if errors:
+            state.errors.extend(errors)
+            state.status = "failed"
+            self._complete_failed(event, "; ".join(errors))
+            self._branch(state, event.name, BranchDecisionValue.SAFE_STOP, "END", "; ".join(errors))
+            return
+        self._complete(event, "Scoring validation passed")
+        self._branch(state, event.name, BranchDecisionValue.VALID, "Remediation & Masking Agent", "Scoring validation passed.")
+
+    def _run_remediation_node(self, state: ScanState) -> None:
+        event = self._begin(state, "Remediation & Masking Agent", "Generating remediation and masking preview")
         assert state.policy_rule_pack is not None
         assert state.risk_scores is not None
+        self._prepare_create_agent(state, event.name, "remediation_reporting_agent")
         plan, preview, report, debug = self.reporting_agent.run(
             scan_id=state.scan_id,
             profiles=state.column_profiles,
@@ -307,21 +954,133 @@ class ComplianceWorkflow:
             purpose=state.purpose,
             timeline=state.agent_timeline,
             enable_masking_preview=bool(state.scan_config.get("enable_masking_preview", True)),
+            pending_review_items=state.pending_review_items,
         )
-        validate_masking_plan(state.column_profiles, plan)
         state.masking_plan = plan
         state.masking_preview = preview
         state.report = report
+        debug.agent_name = event.name
+        debug.prompt_version = state.prompt_versions.get("remediation_reporting_agent", debug.prompt_version)
         state.debug_records.append(debug)
         self._attach_agent_warning(event, debug)
-        self._complete(event, f"Generated {len(plan)} masking actions and report")
-        state.report = state.report.model_copy(
-            update={
-                "agent_timeline": [
-                    timeline_event.model_dump(mode="json")
-                    for timeline_event in state.agent_timeline
-                ]
-            }
+        self._complete(event, f"Generated {len(plan)} masking actions")
+        self._branch(state, event.name, BranchDecisionValue.VALID, "Masking Validation Gate", "Masking output produced.")
+
+    def _validate_masking_node(self, state: ScanState) -> None:
+        event = self._begin(state, "Masking Validation Gate", "Validating masking safety")
+        errors: list[str] = []
+        try:
+            validate_masking_plan(state.column_profiles, state.masking_plan)
+        except ValidationError as exc:
+            errors.append(str(exc))
+        self._validation_event(
+            state,
+            event.name,
+            "validate_masking_plan_tool",
+            ValidationStatus.FAILED if errors else ValidationStatus.PASSED,
+            errors,
+            next_route="safe_stop" if errors else "report_agent",
+        )
+        if errors:
+            state.errors.extend(errors)
+            state.status = "failed"
+            self._complete_failed(event, "; ".join(errors))
+            self._branch(state, event.name, BranchDecisionValue.SAFE_STOP, "END", "; ".join(errors))
+            return
+        self._complete(event, "Masking validation passed")
+        self._branch(state, event.name, BranchDecisionValue.VALID, "Report Agent", "Masking validation passed.")
+
+    def _run_report_node(self, state: ScanState) -> None:
+        event = self._begin(state, "Report Agent", "Finalizing report and run artifacts")
+        for pending in state.agent_timeline:
+            if pending.status == WorkflowStatus.PENDING:
+                pending.status = WorkflowStatus.COMPLETED
+                pending.current_task = "Skipped by graph route"
+                pending.end_time = datetime.now(timezone.utc)
+        state.status = "completed"
+        self._complete(event, "Final report and artifacts ready")
+        self._branch(state, event.name, BranchDecisionValue.COMPLETE, "END", "Workflow completed.")
+        if state.report is not None:
+            llm_warnings = [
+                warning
+                for timeline_event in state.agent_timeline
+                for warning in timeline_event.warnings
+            ]
+            limitations = [
+                limitation
+                for limitation in state.report.limitations
+                if not limitation.startswith("Privacy mode:")
+            ]
+            privacy_limitation = (
+                f"Privacy mode: {state.privacy_mode.value}. Sample persistence and external LLM use should be reviewed before non-demo use."
+            )
+            if llm_warnings and not any("LLM calls" in limitation for limitation in limitations):
+                limitations.append("One or more LLM calls used fallback behavior; review the Agent Trace before relying on the report.")
+            markdown = state.report.markdown
+            if llm_warnings and "## LLM Warnings" not in markdown:
+                markdown = "\n".join([markdown, "", "## LLM Warnings", *[f"- {warning}" for warning in llm_warnings]])
+            if privacy_limitation not in markdown:
+                markdown = "\n".join([markdown, "", "## Privacy Mode", f"- {privacy_limitation}"])
+            state.report = state.report.model_copy(
+                update={
+                    "agent_timeline": [
+                        timeline_event.model_dump(mode="json")
+                        for timeline_event in state.agent_timeline
+                    ],
+                    "llm_warnings": llm_warnings,
+                    "limitations": [*limitations, privacy_limitation],
+                    "markdown": markdown,
+                }
+            )
+        state.debug_records.append(
+            DebugRecord(
+                scan_id=state.scan_id,
+                agent_name=event.name,
+                prompt_version="report_agent_v1.0",
+                model="report-finalizer",
+                input_summary={"report_available": state.report is not None},
+                output={"overall_score": state.risk_scores.overall_score if state.risk_scores else None},
+                validation_status=ValidationStatus.PASSED,
+            )
+        )
+        artifact_writer.write_all(state)
+
+    def _route_classification_validation(self, raw_state: dict) -> str:
+        state = ScanState.model_validate(raw_state)
+        if state.errors or state.status == "failed":
+            return "fail"
+        latest = next((item for item in reversed(state.branch_decisions) if item.from_node == "Classification Validation Gate"), None)
+        return "repair" if latest and latest.decision == BranchDecisionValue.REPAIR else "valid"
+
+    def _route_classification_critic(self, raw_state: dict) -> str:
+        state = ScanState.model_validate(raw_state)
+        latest = next((item for item in reversed(state.branch_decisions) if item.from_node == "Classification Critic Agent"), None)
+        return "human_review" if latest and latest.decision == BranchDecisionValue.HUMAN_REVIEW else "scoring"
+
+    def _route_scoring_validation(self, raw_state: dict) -> str:
+        state = ScanState.model_validate(raw_state)
+        return "fail" if state.errors or state.status == "failed" else "valid"
+
+    def _route_masking_validation(self, raw_state: dict) -> str:
+        state = ScanState.model_validate(raw_state)
+        return "fail" if state.errors or state.status == "failed" else "valid"
+
+    def _prepare_create_agent(self, state: ScanState, agent_name: str, prompt_key: str) -> None:
+        prompt_version = state.prompt_versions.get(prompt_key, "")
+        prompt = load_prompt(prompt_version)
+        _, runtime = create_langchain_agent(
+            system_prompt=prompt or agent_name,
+            tools=[],
+            llm_client=self.llm_client,
+        )
+        self._record_tool(
+            state,
+            agent_name,
+            "create_agent_runtime",
+            {"prompt_version": prompt_version},
+            runtime.__dict__,
+            ValidationStatus.PASSED if runtime.available else ValidationStatus.NOT_RUN,
+            runtime.reason,
         )
 
     def _begin(self, state: ScanState, name: str, task: str) -> TimelineEvent:
@@ -345,15 +1104,41 @@ class ComplianceWorkflow:
         event.validation_result = ValidationStatus.PASSED
         event.output_summary = summary
 
+    def _complete_failed(self, event: TimelineEvent, error: str) -> None:
+        event.status = WorkflowStatus.FAILED
+        event.current_task = "Failed"
+        event.end_time = datetime.now(timezone.utc)
+        event.validation_result = ValidationStatus.FAILED
+        event.error = error
+
     def _attach_agent_warning(self, event: TimelineEvent, debug: DebugRecord) -> None:
         if debug.validation_status == ValidationStatus.FAILED and debug.error:
             event.warnings.append(self._short_warning(debug.error))
             return
         if debug.fallback_used:
             if debug.error:
-                event.warnings.append("LLM output was rejected; validated fallback output was used.")
+                event.warnings.append(
+                    f"LLM call failed: {self._short_warning(debug.error)} Validated fallback output was used."
+                )
             else:
                 event.warnings.append("Agent used validated fallback output.")
+            return
+        metrics = debug.metrics or {}
+        elapsed = metrics.get("llm_elapsed_ms")
+        if not metrics.get("llm_attempted") or not isinstance(elapsed, int):
+            return
+        warning_threshold_ms = int(os.getenv("PDDB_LLM_SLOW_WARNING_MS", "60000"))
+        if elapsed < warning_threshold_ms:
+            return
+        call_count = metrics.get("llm_call_count") or debug.output.get("llm_batches") or 1
+        call_note = (
+            f" across {call_count} LLM calls"
+            if isinstance(call_count, int) and call_count > 1
+            else ""
+        )
+        event.warnings.append(
+            f"LLM call was slow: {elapsed / 1000:.1f}s total{call_note}. Consider a faster model, smaller batch size, or a higher timeout for live demos."
+        )
 
     def _short_warning(self, warning: str, limit: int = 220) -> str:
         compact = " ".join(str(warning).split())
@@ -364,8 +1149,81 @@ class ComplianceWorkflow:
     def _mark_current_failed(self, state: ScanState, error: str) -> None:
         for event in state.agent_timeline:
             if event.status == WorkflowStatus.RUNNING:
-                event.status = WorkflowStatus.FAILED
-                event.end_time = datetime.now(timezone.utc)
-                event.validation_result = ValidationStatus.FAILED
-                event.error = error
+                self._complete_failed(event, error)
                 return
+
+    def _record_tool(
+        self,
+        state: ScanState,
+        agent_name: str,
+        tool_name: str,
+        input_summary: dict,
+        output_summary: dict,
+        status: ValidationStatus = ValidationStatus.PASSED,
+        error: str | None = None,
+    ) -> None:
+        state.tool_call_records.append(
+            ToolCallRecord(
+                scan_id=state.scan_id,
+                agent_name=agent_name,
+                tool_name=tool_name,
+                input_summary=input_summary,
+                output_summary=output_summary,
+                status=status,
+                error=error,
+            )
+        )
+        event = next((item for item in state.agent_timeline if item.name == agent_name), None)
+        if event and tool_name not in event.tools_used:
+            event.tools_used.append(tool_name)
+
+    def _validation_event(
+        self,
+        state: ScanState,
+        agent_name: str,
+        validator_name: str,
+        status: ValidationStatus,
+        errors: list[str],
+        warnings: list[str] | None = None,
+        retry_available: bool = False,
+        next_route: str = "",
+    ) -> None:
+        state.validation_events.append(
+            ValidationEvent(
+                scan_id=state.scan_id,
+                agent_name=agent_name,
+                validator_name=validator_name,
+                status=status,
+                errors=errors,
+                warnings=warnings or [],
+                retry_available=retry_available,
+                next_route=next_route,
+            )
+        )
+
+    def _branch(
+        self,
+        state: ScanState,
+        from_node: str,
+        decision: BranchDecisionValue,
+        to_node: str,
+        reason: str,
+    ) -> None:
+        state.branch_decisions.append(
+            BranchDecision(
+                scan_id=state.scan_id,
+                from_node=from_node,
+                decision=decision,
+                to_node=to_node,
+                reason=reason,
+                state_summary={
+                    "profiles": len(state.column_profiles),
+                    "classifications": len(state.classification_results),
+                    "findings": len(state.compliance_results),
+                    "pending_review_items": len(state.pending_review_items),
+                },
+            )
+        )
+        event = next((item for item in state.agent_timeline if item.name == from_node), None)
+        if event:
+            event.branch_decision = decision.value

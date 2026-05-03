@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections import Counter
 import os
 
+from pydantic import ValidationError
+
 from app.schemas.classification import ClassificationCategory, ClassificationResult
 from app.schemas.column_profile import ColumnProfile
 from app.schemas.common import Sensitivity
@@ -68,6 +70,42 @@ PERSONAL_CATEGORIES = {
 }
 
 
+CATALOG_REFERENCE_TABLES = {
+    "categories",
+    "products",
+    "orderdetails",
+    "region",
+    "territories",
+    "usstates",
+}
+
+CATALOG_REFERENCE_COLUMNS = {
+    "categoryname",
+    "description",
+    "picture",
+    "productname",
+    "quantityperunit",
+    "unitprice",
+    "quantity",
+    "discount",
+    "unitsinstock",
+    "unitsonorder",
+    "reorderlevel",
+    "discontinued",
+    "regiondescription",
+    "territorydescription",
+    "statename",
+    "stateabbr",
+    "stateregion",
+}
+
+BUSINESS_ENTITY_TABLES = {
+    "customers",
+    "suppliers",
+    "shippers",
+}
+
+
 class PersonalDataClassificationAgent:
     def __init__(self, llm_client: LLMClient | None = None) -> None:
         self.llm_client = llm_client or LLMClient()
@@ -90,6 +128,9 @@ class PersonalDataClassificationAgent:
         llm_submitted_count = 0
         llm_attempted = False
         llm_elapsed_ms = None
+        llm_batch_timings: list[dict[str, object]] = []
+        llm_responses: list[dict[str, object]] = []
+        llm_normalization_notes: list[str] = []
         prompt_text = load_prompt(PROMPT_VERSION) or ""
         if self.llm_client.available:
             review_profiles = [
@@ -99,24 +140,71 @@ class PersonalDataClassificationAgent:
             ]
             llm_review_count = len(review_profiles)
             if review_profiles:
-                try:
-                    max_profiles = int(os.getenv("PDDB_LLM_MAX_REVIEW_PROFILES", "8"))
-                    llm_submitted_count = min(len(review_profiles), max_profiles)
-                    llm_attempted = True
-                    timer = start_timer()
-                    results = self._merge_llm_classifications(
-                        results,
-                        review_profiles[:max_profiles],
-                        policy,
-                        prompt_text,
-                    )
-                    llm_elapsed_ms = elapsed_ms(timer)
-                except LLMUnavailable as exc:
-                    llm_elapsed_ms = elapsed_ms(timer) if "timer" in locals() else None
+                max_profiles = int(os.getenv("PDDB_LLM_MAX_REVIEW_PROFILES", "12"))
+                llm_batch_size = max(1, int(os.getenv("PDDB_LLM_REVIEW_BATCH_SIZE", "4")))
+                selected_profiles = review_profiles[:max_profiles]
+                llm_submitted_count = len(selected_profiles)
+                llm_attempted = True
+                timer = start_timer()
+                llm_errors: list[str] = []
+                successful_batches = 0
+                for batch_number, batch_profiles in enumerate(
+                    self._chunks(selected_profiles, llm_batch_size),
+                    start=1,
+                ):
+                    batch_timer = start_timer()
+                    try:
+                        response = self._request_llm_classification_batch(
+                            batch_profiles,
+                            policy,
+                            prompt_text,
+                        )
+                        llm_responses.append(
+                            {
+                                "batch": batch_number,
+                                "profiles": len(batch_profiles),
+                                "response": response,
+                            }
+                        )
+                        results = self._merge_llm_classification_response(
+                            results,
+                            batch_profiles,
+                            response,
+                            llm_normalization_notes,
+                        )
+                        successful_batches += 1
+                        llm_batch_timings.append(
+                            {
+                                "batch": batch_number,
+                                "profiles": len(batch_profiles),
+                                "elapsed_ms": elapsed_ms(batch_timer),
+                                "status": "completed",
+                            }
+                        )
+                    except LLMUnavailable as exc:
+                        error = str(exc)
+                        llm_batch_timings.append(
+                            {
+                                "batch": batch_number,
+                                "profiles": len(batch_profiles),
+                                "elapsed_ms": elapsed_ms(batch_timer),
+                                "status": "failed",
+                                "error": error,
+                            }
+                        )
+                        llm_errors.append(f"batch {batch_number}: {error}")
+                llm_elapsed_ms = elapsed_ms(timer)
+                if llm_errors:
                     fallback_used = True
-                    llm_error = str(exc)
+                    llm_error = " | ".join(llm_errors)
 
         counts = Counter(result.category.value for result in results)
+        llm_batch_count = (
+            (llm_submitted_count + max(1, int(os.getenv("PDDB_LLM_REVIEW_BATCH_SIZE", "4"))) - 1)
+            // max(1, int(os.getenv("PDDB_LLM_REVIEW_BATCH_SIZE", "4")))
+            if llm_submitted_count
+            else 0
+        )
         debug = DebugRecord(
             scan_id=scan_id,
             agent_name="Personal Data Classification Agent",
@@ -129,7 +217,15 @@ class PersonalDataClassificationAgent:
                 "llm_review_profiles": llm_review_count,
                 **prompt_metadata(PROMPT_VERSION),
             },
-            output={"category_counts": dict(counts), "llm_error": llm_error},
+            output={
+                "category_counts": dict(counts),
+                "llm_error": llm_error,
+                "llm_successful_batches": successful_batches if llm_attempted else 0,
+                "llm_batches": llm_batch_count,
+                "llm_batch_timings": llm_batch_timings,
+                "llm_responses": llm_responses,
+                "llm_normalization_notes": llm_normalization_notes,
+            },
             conversation=llm_conversation(
                 prompt_title="Classification prompt",
                 prompt=prompt_text,
@@ -137,26 +233,44 @@ class PersonalDataClassificationAgent:
                 payload_summary={
                     "review_profiles": llm_review_count,
                     "submitted_profiles": llm_submitted_count,
-                    "submitted_limit": int(os.getenv("PDDB_LLM_MAX_REVIEW_PROFILES", "8")),
+                    "submitted_limit": int(os.getenv("PDDB_LLM_MAX_REVIEW_PROFILES", "12")),
+                    "submitted_batches": llm_batch_count,
+                    "batch_size": int(os.getenv("PDDB_LLM_REVIEW_BATCH_SIZE", "4")),
                     "sample_values_per_profile": 3,
                     "policy": policy.policy_name,
                 },
                 outcome=(
-                    "LLM classifications merged into deterministic baseline."
+                    "LLM classifications merged into baseline."
                     if llm_attempted and not fallback_used
-                    else "Deterministic classification used for final output."
+                    else (
+                        "LLM classifications partially merged; fallback baseline retained for failed batches."
+                        if llm_attempted and fallback_used
+                        else "Baseline classification used for final output."
+                    )
                 ),
                 error=llm_error,
             ),
-            metrics=llm_metrics(
-                self.llm_client,
-                attempted=llm_attempted,
-                elapsed=llm_elapsed_ms,
-                fallback_used=fallback_used,
-                error=llm_error,
-                submitted_items=llm_submitted_count,
-                eligible_items=llm_review_count,
-            ),
+            metrics={
+                **llm_metrics(
+                    self.llm_client,
+                    attempted=llm_attempted,
+                    elapsed=llm_elapsed_ms,
+                    fallback_used=fallback_used,
+                    error=llm_error,
+                    submitted_items=llm_submitted_count,
+                    eligible_items=llm_review_count,
+                ),
+                "llm_call_count": llm_batch_count,
+                "llm_average_call_ms": (
+                    round(
+                        sum(item["elapsed_ms"] for item in llm_batch_timings if isinstance(item.get("elapsed_ms"), int))
+                        / len(llm_batch_timings)
+                    )
+                    if llm_batch_timings
+                    else None
+                ),
+                "llm_batch_timings": llm_batch_timings,
+            },
             product_assessment=assessment(
                 attempted=llm_attempted,
                 fallback_used=fallback_used,
@@ -168,6 +282,13 @@ class PersonalDataClassificationAgent:
             error=llm_error,
         )
         return results, debug
+
+    def _chunks(
+        self,
+        profiles: list[ColumnProfile],
+        size: int,
+    ) -> list[list[ColumnProfile]]:
+        return [profiles[offset : offset + size] for offset in range(0, len(profiles), size)]
 
     def classify_profile(
         self, profile: ColumnProfile, policy: PolicyRulePack
@@ -192,6 +313,10 @@ class PersonalDataClassificationAgent:
                 0.94,
                 "Primary operational identifier is treated as business data by default.",
             )
+
+        context_result = self._contextual_business_result(profile, normalized_table, normalized_column)
+        if context_result:
+            return context_result
 
         signal_text = " ".join(profile.deterministic_signals).lower()
         category = self._category_from_signals(signal_text)
@@ -225,6 +350,61 @@ class PersonalDataClassificationAgent:
             0.45,
             "Insufficient metadata or sample evidence for a confident classification.",
         )
+
+    def _contextual_business_result(
+        self,
+        profile: ColumnProfile,
+        normalized_table: str,
+        normalized_column: str,
+    ) -> ClassificationResult | None:
+        if normalized_table in CATALOG_REFERENCE_TABLES:
+            if normalized_column.endswith("id") or profile.is_foreign_key:
+                return self._result(
+                    profile,
+                    ClassificationCategory.BUSINESS_IDENTIFIER,
+                    0.93,
+                    "Reference/catalog key is operational business data, not natural-person data.",
+                )
+            if (
+                normalized_column in CATALOG_REFERENCE_COLUMNS
+                or any(
+                    token in normalized_column
+                    for token in (
+                        "product",
+                        "category",
+                        "description",
+                        "price",
+                        "quantity",
+                        "discount",
+                        "unit",
+                        "region",
+                        "territory",
+                        "state",
+                        "picture",
+                    )
+                )
+            ):
+                return self._result(
+                    profile,
+                    ClassificationCategory.NON_PERSONAL,
+                    0.94,
+                    "Samples and table context indicate catalog/reference business data rather than natural-person data.",
+                )
+        if normalized_table in BUSINESS_ENTITY_TABLES and normalized_column == "companyname":
+            return self._result(
+                profile,
+                ClassificationCategory.BUSINESS_IDENTIFIER,
+                0.92,
+                "Company name identifies a business entity in this schema, not a natural person.",
+            )
+        if normalized_table in {"customers", "suppliers"} and normalized_column == "contacttitle":
+            return self._result(
+                profile,
+                ClassificationCategory.NON_PERSONAL,
+                0.92,
+                "Contact title is a role label and the samples do not identify a natural person.",
+            )
+        return None
 
     def _category_from_signals(self, signal_text: str) -> ClassificationCategory | None:
         ordered = [
@@ -270,13 +450,12 @@ class PersonalDataClassificationAgent:
             requires_human_review=confidence < 0.90,
         )
 
-    def _merge_llm_classifications(
+    def _request_llm_classification_batch(
         self,
-        baseline: list[ClassificationResult],
         review_profiles: list[ColumnProfile],
         policy: PolicyRulePack,
         prompt_text: str | None = None,
-    ) -> list[ClassificationResult]:
+    ) -> dict:
         payload = {
             "policy": {
                 "policy_name": policy.policy_name,
@@ -299,7 +478,7 @@ class PersonalDataClassificationAgent:
                 for profile in review_profiles
             ],
         }
-        response = self.llm_client.request_json(
+        return self.llm_client.request_json(
             name="classification_batch",
             system=(
                 (prompt_text if prompt_text is not None else (load_prompt(PROMPT_VERSION) or ""))
@@ -346,11 +525,122 @@ class PersonalDataClassificationAgent:
                 "additionalProperties": False,
             },
         )
+
+    def _merge_llm_classification_response(
+        self,
+        baseline: list[ClassificationResult],
+        review_profiles: list[ColumnProfile],
+        response: dict,
+        normalization_notes: list[str] | None = None,
+    ) -> list[ClassificationResult]:
         profile_map = {profile.identifier: profile for profile in review_profiles}
+        baseline_map = {result.identifier: result for result in baseline}
         replacements: dict[str, ClassificationResult] = {}
-        for item in response.get("classifications", []):
-            result = ClassificationResult.model_validate(item)
+        classifications = response.get("classifications")
+        if not isinstance(classifications, list):
+            raise LLMUnavailable("LLM response did not include a classifications array.")
+        for item in classifications:
+            item = self._normalize_llm_classification_item(
+                item,
+                profile_map,
+                baseline_map,
+                normalization_notes,
+            )
+            try:
+                result = ClassificationResult.model_validate(item)
+            except ValidationError as exc:
+                first_error = exc.errors()[0] if exc.errors() else {}
+                field = ".".join(str(part) for part in first_error.get("loc", [])) or "classification"
+                message = first_error.get("msg", "invalid classification row")
+                raise LLMUnavailable(f"LLM returned invalid classification row at {field}: {message}") from exc
             if result.identifier not in profile_map:
                 raise LLMUnavailable(f"LLM invented or changed column name: {result.identifier}")
+            baseline_result = baseline_map.get(result.identifier)
+            if baseline_result and self._should_preserve_contextual_business_result(baseline_result, result):
+                if normalization_notes is not None:
+                    normalization_notes.append(
+                        f"Preserved contextual business classification for {result.identifier}; LLM proposed {result.category.value}."
+                    )
+                result = baseline_result.model_copy(
+                    update={
+                        "reason": f"{baseline_result.reason} LLM personal-data override was rejected because catalog/business context was stronger.",
+                    }
+                )
             replacements[result.identifier] = result
         return [replacements.get(result.identifier, result) for result in baseline]
+
+    def _normalize_llm_classification_item(
+        self,
+        item: object,
+        profile_map: dict[str, ColumnProfile],
+        baseline_map: dict[str, ClassificationResult],
+        normalization_notes: list[str] | None,
+    ) -> dict:
+        if not isinstance(item, dict):
+            raise LLMUnavailable("LLM returned a non-object classification row.")
+        normalized = dict(item)
+        table = str(normalized.get("table", "")).strip()
+        column = str(normalized.get("column", "")).strip()
+        identifier = f"{table}.{column}" if table and column else ""
+        if identifier not in profile_map:
+            raise LLMUnavailable(f"LLM invented or changed column name: {identifier or 'missing table/column'}")
+        baseline = baseline_map.get(identifier)
+        if not normalized.get("evidence") or not isinstance(normalized.get("evidence"), dict):
+            normalized["evidence"] = baseline.evidence if baseline else {"normalization": "LLM omitted evidence."}
+            if normalization_notes is not None:
+                normalization_notes.append(f"Filled missing evidence for {identifier}.")
+        if not normalized.get("category") and baseline:
+            normalized["category"] = baseline.category.value
+            if normalization_notes is not None:
+                normalization_notes.append(f"Filled missing category for {identifier} from baseline.")
+        try:
+            category = ClassificationCategory(normalized["category"])
+        except ValueError as exc:
+            raise LLMUnavailable(
+                f"LLM returned invalid category for {identifier}: {normalized.get('category')}"
+            ) from exc
+        if "personal_data" not in normalized:
+            normalized["personal_data"] = category in PERSONAL_CATEGORIES
+            if normalization_notes is not None:
+                normalization_notes.append(f"Filled missing personal_data for {identifier}.")
+        if not normalized.get("sensitivity"):
+            normalized["sensitivity"] = CATEGORY_SENSITIVITY[category].value
+            if normalization_notes is not None:
+                normalization_notes.append(f"Filled missing sensitivity for {identifier}.")
+        if normalized.get("confidence") is None:
+            normalized["confidence"] = baseline.confidence if baseline else 0.5
+            if normalization_notes is not None:
+                normalization_notes.append(f"Filled missing confidence for {identifier}.")
+        if not normalized.get("reason"):
+            baseline_reason = baseline.reason if baseline else "No baseline reason was available."
+            normalized["reason"] = f"LLM omitted reason; retained baseline reason: {baseline_reason}"
+            normalized["requires_human_review"] = True
+            if normalization_notes is not None:
+                normalization_notes.append(f"Filled missing reason for {identifier} and forced human review.")
+        if "requires_human_review" not in normalized:
+            normalized["requires_human_review"] = (
+                float(normalized.get("confidence", 0.0)) < 0.90
+                or category == ClassificationCategory.UNKNOWN
+            )
+            if normalization_notes is not None:
+                normalization_notes.append(f"Filled missing requires_human_review for {identifier}.")
+        return normalized
+
+    def _should_preserve_contextual_business_result(
+        self,
+        baseline: ClassificationResult,
+        proposed: ClassificationResult,
+    ) -> bool:
+        if baseline.category not in {
+            ClassificationCategory.NON_PERSONAL,
+            ClassificationCategory.BUSINESS_IDENTIFIER,
+        }:
+            return False
+        if baseline.confidence < 0.90 or not proposed.personal_data:
+            return False
+        baseline_reason = baseline.reason.lower()
+        return (
+            "catalog/reference business data" in baseline_reason
+            or "company name identifies a business entity" in baseline_reason
+            or "reference/catalog key" in baseline_reason
+        )

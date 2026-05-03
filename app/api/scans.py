@@ -4,13 +4,18 @@ import csv
 import io
 import json
 from collections import Counter
+from dataclasses import replace
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from fastapi.responses import PlainTextResponse, Response
 
+from app.schemas.classification import ClassificationCategory
+from app.schemas.common import Sensitivity
 from app.schemas.debug import DebugRecord
-from app.schemas.scan import HumanCorrectionRequest, ReplayRequest, ScanRequest
+from app.schemas.debug import ReviewStatus
+from app.schemas.scan import HumanCorrectionRequest, ReplayRequest, ReviewResolutionRequest, ScanRequest
+from app.services.llm_client import LLMClient, LLMConfig
 from app.services.replay_service import ReplayService
 from app.services.scan_store import scan_store
 from app.workflows.graph import ComplianceWorkflow
@@ -35,6 +40,7 @@ def list_scans() -> dict:
                 "database": state.scan_config.get("database"),
                 "purpose": state.purpose,
                 "policy": state.policy_source.get("policy_id"),
+                "llm_model": state.scan_config.get("llm_model"),
                 "overall_score": state.risk_scores.overall_score if state.risk_scores else None,
                 "findings": len(state.compliance_results),
                 "started_at": _started_at(state),
@@ -75,6 +81,9 @@ def get_scan_status(scan_id: str) -> dict:
         "progress": _progress(state),
         "validation_status": "failed" if state.errors else "passed",
         "status": _scan_status(state),
+        "privacy_mode": state.privacy_mode.value,
+        "llm_model": state.scan_config.get("llm_model"),
+        "pending_review_items": len([item for item in state.pending_review_items if item.status == ReviewStatus.PENDING]),
         "warnings": _warnings(state),
         "errors": state.errors,
     }
@@ -167,6 +176,54 @@ def get_debug(scan_id: str) -> dict:
     return {"debug_records": [_debug_record(record) for record in state.debug_records]}
 
 
+@router.get("/{scan_id}/branch-decisions")
+def get_branch_decisions(scan_id: str) -> dict:
+    state = _get_state(scan_id)
+    return {"branch_decisions": [item.model_dump(mode="json") for item in state.branch_decisions]}
+
+
+@router.get("/{scan_id}/tool-calls")
+def get_tool_calls(scan_id: str) -> dict:
+    state = _get_state(scan_id)
+    return {"tool_calls": [item.model_dump(mode="json") for item in state.tool_call_records]}
+
+
+@router.get("/{scan_id}/review-items")
+def get_review_items(scan_id: str) -> dict:
+    state = _get_state(scan_id)
+    return {"review_items": [item.model_dump(mode="json") for item in state.pending_review_items]}
+
+
+@router.post("/{scan_id}/review-items/{review_id}")
+def resolve_review_item(scan_id: str, review_id: str, request: ReviewResolutionRequest) -> dict:
+    state = _get_state(scan_id)
+    item = next((candidate for candidate in state.pending_review_items if candidate.review_id == review_id), None)
+    if item is None:
+        raise HTTPException(status_code=404, detail=f"Review item not found: {review_id}")
+    try:
+        item.status = ReviewStatus(request.status)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid review status: {request.status}") from exc
+    item.correction = request.correction
+    item.reviewer = request.reviewer
+    item.resolved_at = datetime.now(timezone.utc)
+    _apply_review_resolution_to_classification(state, item)
+    scan_store.save(state)
+    return {"saved": True, "review_item": item.model_dump(mode="json")}
+
+
+@router.post("/{scan_id}/resume")
+def resume_scan(scan_id: str, background_tasks: BackgroundTasks) -> dict:
+    state = _get_state(scan_id)
+    unresolved = [item for item in state.pending_review_items if item.status == ReviewStatus.PENDING]
+    if unresolved:
+        raise HTTPException(status_code=400, detail=f"{len(unresolved)} review items are still pending")
+    state.status = "running"
+    scan_store.save(state)
+    background_tasks.add_task(_run_scan_background, state.scan_id)
+    return {"scan_id": state.scan_id, "status": "running", "current_step": _current_step(state)}
+
+
 @router.get("/{scan_id}/corrections")
 def get_corrections(scan_id: str) -> dict:
     state = _get_state(scan_id)
@@ -209,8 +266,9 @@ def add_correction(scan_id: str, request: HumanCorrectionRequest) -> dict:
 def replay_scan(scan_id: str, request: ReplayRequest) -> dict:
     state = _get_state(scan_id)
     before = _comparison_snapshot(state)
+    replay_runner = ReplayService(_workflow_for_state(state))
     try:
-        replayed = replay_service.replay(state, request)
+        replayed = replay_runner.replay(state, request)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     comparison = {
@@ -238,8 +296,46 @@ def get_comparisons(scan_id: str) -> dict:
 
 def _run_scan_background(scan_id: str) -> None:
     state = scan_store.get(scan_id)
-    final_state = workflow.run(state, on_update=scan_store.save)
+    final_state = _workflow_for_state(state).run(state, on_update=scan_store.save)
     scan_store.save(final_state)
+
+
+def _workflow_for_state(state) -> ComplianceWorkflow:
+    config = LLMConfig.from_env()
+    llm_model = state.scan_config.get("llm_model")
+    if llm_model:
+        config = replace(config, model=str(llm_model))
+    return ComplianceWorkflow(llm_client=LLMClient(config))
+
+
+def _apply_review_resolution_to_classification(state, item) -> None:
+    if not item.table or not item.column:
+        return
+    result = next(
+        (
+            candidate
+            for candidate in state.classification_results
+            if candidate.table == item.table and candidate.column == item.column
+        ),
+        None,
+    )
+    if result is None:
+        return
+    update = {"requires_human_review": False}
+    if item.status == ReviewStatus.CORRECTED and item.correction:
+        if item.correction.get("category"):
+            update["category"] = ClassificationCategory(item.correction["category"])
+        if item.correction.get("personal_data") is not None:
+            update["personal_data"] = bool(item.correction["personal_data"])
+        if item.correction.get("sensitivity"):
+            update["sensitivity"] = Sensitivity(item.correction["sensitivity"])
+        update["confidence"] = float(item.correction.get("confidence", 0.99))
+        note = item.correction.get("note") or "Classification corrected during human review."
+        update["reason"] = f"{result.reason} Human review: {note}"
+    for index, candidate in enumerate(state.classification_results):
+        if candidate.identifier == result.identifier:
+            state.classification_results[index] = candidate.model_copy(update=update)
+            break
 
 
 def _get_state(scan_id: str):
@@ -252,11 +348,13 @@ def _get_state(scan_id: str):
 def _progress(state) -> float:
     if not state.agent_timeline:
         return 0.0
-    completed = sum(1 for event in state.agent_timeline if event.status == "completed")
+    completed = sum(1 for event in state.agent_timeline if event.status in {"completed", "skipped"})
     return completed / len(state.agent_timeline)
 
 
 def _scan_status(state) -> str:
+    if getattr(state, "status", None) in {"completed", "failed", "waiting_review"}:
+        return state.status
     if state.errors:
         return "failed"
     if _progress(state) >= 1:
@@ -286,13 +384,25 @@ def _ended_at(state) -> str | None:
 
 
 def _comparison_snapshot(state) -> dict:
+    classifications = {
+        result.identifier: {
+            "category": result.category.value,
+            "confidence": result.confidence,
+            "requires_human_review": result.requires_human_review,
+        }
+        for result in state.classification_results
+    }
     return {
         "classification_counts": dict(
             Counter(result.category.value for result in state.classification_results)
         ),
+        "classifications": classifications,
         "findings": len(state.compliance_results),
         "overall_score": state.risk_scores.overall_score if state.risk_scores else None,
-        "masking_actions": len(state.masking_plan),
+        "masking_actions": {
+            f"{item.table}.{item.column}": item.action.value for item in state.masking_plan
+        },
+        "report_summary": state.report.executive_summary if state.report else None,
     }
 
 

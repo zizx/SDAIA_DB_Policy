@@ -42,7 +42,8 @@ class PolicyRuleEngineeringAgent:
         llm_error = None
         llm_attempted = False
         llm_elapsed_ms = None
-        policy_deadline_seconds = int(os.getenv("PDDB_POLICY_LLM_TIMEOUT_SECONDS", "180"))
+        llm_response: dict | None = None
+        policy_deadline_seconds = int(os.getenv("PDDB_POLICY_LLM_TIMEOUT_SECONDS", "75"))
         generation_mode = "approved_default_pack"
         validation_errors: list[str] = []
         normalization_notes: list[str] = []
@@ -110,6 +111,7 @@ class PolicyRuleEngineeringAgent:
                         "validation_errors": [],
                         "normalization_notes": ["Reused cached validated AI policy output for unchanged source, prompt, and model."],
                         "llm_error": None,
+                        "llm_response": cached_metadata.get("llm_response"),
                     },
                     conversation=llm_conversation(
                         prompt_title="Policy rule generation prompt",
@@ -164,6 +166,7 @@ class PolicyRuleEngineeringAgent:
                     max_tokens=2400,
                     timeout_seconds=policy_deadline_seconds,
                 )
+                llm_response = response
                 candidate_payload = response.get("policy_rule_pack")
                 if candidate_payload:
                     candidate_payload, normalization_notes = self._canonicalize_candidate_payload(candidate_payload)
@@ -194,6 +197,7 @@ class PolicyRuleEngineeringAgent:
                         policy,
                         {
                             "interpretation": interpretation,
+                            "llm_response": llm_response,
                             "prompt_version": PROMPT_VERSION,
                             "model": self.llm_client.config.model,
                         },
@@ -252,6 +256,7 @@ class PolicyRuleEngineeringAgent:
                 "validation_errors": validation_errors,
                 "normalization_notes": normalization_notes,
                 "llm_error": llm_error,
+                "llm_response": llm_response,
             },
             conversation=llm_conversation(
                 prompt_title="Policy rule generation prompt",
@@ -289,11 +294,34 @@ class PolicyRuleEngineeringAgent:
         return policy, debug
 
     def _generation_schema(self) -> dict:
+        detection_rule_schema = {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "type": {"type": "string", "enum": ["regex", "keyword", "data_type", "context"]},
+                "pattern": {"type": ["string", "null"]},
+                "keywords": {"type": "array", "items": {"type": "string"}},
+                "data_category": {"type": "string"},
+                "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+            },
+            "required": ["name", "type", "keywords", "data_category", "confidence"],
+            "additionalProperties": False,
+        }
+        category_update_schema = {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "keywords": {"type": "array", "items": {"type": "string"}},
+                "regex_rules": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        }
         return {
             "type": "object",
             "properties": {
-                "generated_detection_rules": {"type": "array", "items": {"type": "object"}},
-                "category_updates": {"type": "array", "items": {"type": "object"}},
+                "generated_detection_rules": {"type": "array", "items": detection_rule_schema},
+                "category_updates": {"type": "array", "items": category_update_schema},
                 "policy_interpretation": {"type": "string"},
                 "risk_focus": {"type": "array", "items": {"type": "string"}},
                 "feasibility_notes": {"type": "array", "items": {"type": "string"}},
@@ -348,6 +376,11 @@ class PolicyRuleEngineeringAgent:
         notes: list[str] = []
         for rule in candidate.get("detection_rules", []):
             notes.extend(self._canonicalize_rule(rule))
+        for category in candidate.get("data_categories", []):
+            if isinstance(category.get("regex_rules"), list):
+                category["regex_rules"] = self._dedupe(category["regex_rules"])
+            if isinstance(category.get("keywords"), list):
+                category["keywords"] = self._dedupe(category["keywords"])
         return candidate, notes
 
     def _build_policy_from_extraction(
@@ -373,18 +406,10 @@ class PolicyRuleEngineeringAgent:
                 notes.append("Skipped generated detection rule that was not an object.")
                 continue
             rule = deepcopy(raw_rule)
-            if not rule.get("name") and rule.get("rule_name"):
-                rule["name"] = rule["rule_name"]
-                rule.pop("rule_name", None)
-                notes.append(f"Mapped rule_name to name for {rule['name']}.")
-            if not rule.get("data_category") and rule.get("category"):
-                rule["data_category"] = rule["category"]
-                rule.pop("category", None)
-                notes.append(f"Mapped category to data_category for {rule.get('name', 'unnamed_rule')}.")
+            notes.extend(self._canonicalize_rule(rule))
             if not rule.get("name"):
                 notes.append("Skipped generated detection rule without a name.")
                 continue
-            notes.extend(self._canonicalize_rule(rule))
             rule.setdefault("keywords", [])
             detection_rules_by_name[rule["name"]] = rule
         candidate["detection_rules"] = list(detection_rules_by_name.values())
@@ -492,36 +517,125 @@ class PolicyRuleEngineeringAgent:
     def _canonicalize_rule(self, rule: dict) -> list[str]:
         notes: list[str] = []
         name = rule.get("name", "unnamed_rule")
+        if not rule.get("name") and rule.get("rule_name"):
+            rule["name"] = rule["rule_name"]
+            rule.pop("rule_name", None)
+            name = rule["name"]
+            notes.append(f"Mapped rule_name to name for {name}.")
+        if not rule.get("data_category"):
+            for alias in ("category", "category_name", "dataCategory"):
+                if rule.get(alias):
+                    rule["data_category"] = rule[alias]
+                    notes.append(f"Mapped {alias} to data_category for {name}.")
+                    break
+        if not rule.get("type"):
+            for alias in ("detector_type", "detectorType", "rule_type", "match_type"):
+                if rule.get(alias):
+                    rule["type"] = rule[alias]
+                    notes.append(f"Mapped {alias} to type for {name}.")
+                    break
+        if not rule.get("pattern"):
+            for alias in ("regex", "regex_pattern", "pattern_regex"):
+                if rule.get(alias):
+                    rule["pattern"] = rule[alias]
+                    notes.append(f"Mapped {alias} to pattern for {name}.")
+                    break
+        if not rule.get("keywords") and isinstance(rule.get("keyword"), str):
+            rule["keywords"] = [rule["keyword"]]
+            notes.append(f"Mapped keyword to keywords for {name}.")
+
+        original_type = rule.get("type")
+        if isinstance(original_type, str):
+            normalized_type = self._normalize_detector_type(original_type)
+            if normalized_type != original_type:
+                notes.append(f"Normalized detector type {original_type} to {normalized_type} for {name}.")
+                rule["type"] = normalized_type
+        if not rule.get("type"):
+            rule["type"] = "regex" if rule.get("pattern") else "keyword" if rule.get("keywords") else "context"
+            notes.append(f"Inferred detector type {rule['type']} for {name}.")
+
         if rule.get("type") != "regex" and rule.get("pattern"):
             notes.append(f"Removed non-regex pattern from {name}.")
             rule["pattern"] = None
         if rule.get("keywords") is None:
             notes.append(f"Converted null keywords to an empty list for {name}.")
             rule["keywords"] = []
+        if isinstance(rule.get("keywords"), str):
+            rule["keywords"] = [item.strip() for item in rule["keywords"].split(",") if item.strip()]
+            notes.append(f"Converted comma-separated keywords to a list for {name}.")
         if isinstance(rule.get("confidence"), str):
             confidence_map = {"critical": 0.95, "high": 0.88, "medium": 0.72, "low": 0.55}
             normalized = confidence_map.get(rule["confidence"].strip().lower())
             if normalized is not None:
                 notes.append(f"Converted confidence label {rule['confidence']} to {normalized} for {name}.")
                 rule["confidence"] = normalized
+        if rule.get("confidence") is None:
+            for alias in ("confidence_score", "score", "probability"):
+                if rule.get(alias) is not None:
+                    rule["confidence"] = rule[alias]
+                    notes.append(f"Mapped {alias} to confidence for {name}.")
+                    break
+        if isinstance(rule.get("confidence"), (int, float)):
+            confidence = float(rule["confidence"])
+            if confidence > 1:
+                confidence = confidence / 100
+                notes.append(f"Converted percentage confidence to decimal for {name}.")
+            clamped = min(max(confidence, 0.0), 1.0)
+            if clamped != confidence:
+                notes.append(f"Clamped confidence to {clamped} for {name}.")
+            rule["confidence"] = clamped
+        if rule.get("confidence") is None:
+            defaults = {"regex": 0.86, "keyword": 0.74, "data_type": 0.7, "context": 0.62}
+            rule["confidence"] = defaults.get(rule.get("type"), 0.62)
+            notes.append(f"Added default confidence {rule['confidence']} for {name}.")
+
+        allowed_keys = {"name", "type", "pattern", "keywords", "data_category", "confidence"}
+        for key in list(rule.keys()):
+            if key not in allowed_keys:
+                rule.pop(key, None)
+                notes.append(f"Removed unsupported field {key} from {name}.")
         return notes
+
+    def _normalize_detector_type(self, value: str) -> str:
+        normalized = value.strip().lower().replace("-", "_").replace(" ", "_")
+        aliases = {
+            "regex_rule": "regex",
+            "regular_expression": "regex",
+            "regexp": "regex",
+            "keyword_match": "keyword",
+            "keywords": "keyword",
+            "data_type_match": "data_type",
+            "datatype": "data_type",
+            "schema_type": "data_type",
+            "contextual": "context",
+            "context_rule": "context",
+        }
+        return aliases.get(normalized, normalized)
 
     def _rule_inventory(self, policy: PolicyRulePack) -> dict:
         by_type = {"regex": 0, "keyword": 0, "data_type": 0, "context": 0}
-        examples = []
+        rule_details = []
         for rule in policy.detection_rules:
             by_type[rule.type] = by_type.get(rule.type, 0) + 1
-            if len(examples) < 6:
-                examples.append(
-                    {
-                        "name": rule.name,
-                        "type": rule.type,
-                        "category": rule.data_category,
-                        "pattern": rule.pattern,
-                        "keywords": rule.keywords[:5],
-                    }
-                )
+            rule_details.append(
+                {
+                    "name": rule.name,
+                    "type": rule.type,
+                    "category": rule.data_category,
+                    "pattern": rule.pattern,
+                    "keywords": rule.keywords[:8],
+                    "confidence": rule.confidence,
+                }
+            )
         category_regex_count = sum(len(category.regex_rules) for category in policy.data_categories)
+        category_regex_mappings = [
+            {
+                "category": category.name,
+                "regex_rules": category.regex_rules,
+            }
+            for category in policy.data_categories
+            if category.regex_rules
+        ]
         return {
             "total_detection_rules": len(policy.detection_rules),
             "regex_rules": by_type.get("regex", 0) + category_regex_count,
@@ -529,5 +643,10 @@ class PolicyRuleEngineeringAgent:
             "data_type_rules": by_type.get("data_type", 0),
             "context_rules": by_type.get("context", 0),
             "category_regex_rules": category_regex_count,
-            "examples": examples,
+            "regex_rule_details": [rule for rule in rule_details if rule["type"] == "regex"],
+            "keyword_rule_details": [rule for rule in rule_details if rule["type"] == "keyword"],
+            "data_type_rule_details": [rule for rule in rule_details if rule["type"] == "data_type"],
+            "context_rule_details": [rule for rule in rule_details if rule["type"] == "context"],
+            "category_regex_mappings": category_regex_mappings,
+            "examples": rule_details[:6],
         }

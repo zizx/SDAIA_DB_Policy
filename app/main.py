@@ -10,6 +10,7 @@ from app.api.ai import router as ai_router
 from app.api.database import router as database_router
 from app.api.health import router as health_router
 from app.api.policies import router as policies_router
+from app.api.prompts import router as prompts_router
 from app.api.scans import router as scans_router
 from app.services.scan_store import scan_store
 
@@ -22,6 +23,7 @@ app = FastAPI(
 app.include_router(health_router)
 app.include_router(scans_router)
 app.include_router(policies_router)
+app.include_router(prompts_router)
 app.include_router(database_router)
 app.include_router(ai_router)
 

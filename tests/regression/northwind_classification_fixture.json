@@ -17,6 +17,22 @@
       "expected_category": "non_personal"
     },
     {
+      "table": "Categories",
+      "column": "Description",
+      "data_type": "text",
+      "is_primary_key": false,
+      "samples": ["Soft drinks, coffees, teas, beers, and ales"],
+      "expected_category": "non_personal"
+    },
+    {
+      "table": "Order Details",
+      "column": "UnitPrice",
+      "data_type": "numeric",
+      "is_primary_key": false,
+      "samples": [18.0],
+      "expected_category": "non_personal"
+    },
+    {
       "table": "Employees",
       "column": "HomePhone",
       "data_type": "varchar",

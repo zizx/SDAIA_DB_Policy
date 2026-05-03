@@ -91,18 +91,25 @@ class ComplianceRiskScoringAgent:
             )
 
         principle_scores = self._principle_scores(principles, findings)
-        overall_score = (
-            round(sum(column_scores.values()) / len(column_scores)) if column_scores else 100
+        column_average = (
+            sum(column_scores.values()) / len(column_scores) if column_scores else 100.0
         )
+        principle_average = (
+            sum(principle_scores.values()) / len(principle_scores)
+            if principle_scores
+            else 100.0
+        )
+        overall_score = round(column_average)
         if principle_scores:
-            overall_score = round((overall_score + sum(principle_scores.values()) / len(principle_scores)) / 2)
-        explanations = {
-            "overall": "Score combines column-level personal-data risk with principle-level findings.",
-            **{
-                principle: f"{principle} score reflects associated finding impacts."
-                for principle in principle_scores
-            },
-        }
+            overall_score = round((column_average + principle_average) / 2)
+        explanations = self._score_explanations(
+            findings=findings,
+            column_average=column_average,
+            principle_average=principle_average,
+            principle_scores=principle_scores,
+            overall_score=overall_score,
+            column_count=len(column_scores),
+        )
         scores = RiskScores(
             column_scores=column_scores,
             principle_scores=principle_scores,
@@ -113,12 +120,13 @@ class ComplianceRiskScoringAgent:
         llm_error = None
         llm_attempted = False
         llm_elapsed_ms = None
+        llm_response: dict | None = None
         prompt_text = load_prompt(PROMPT_VERSION) or ""
         if self.llm_client.available and findings:
             try:
                 llm_attempted = True
                 timer = start_timer()
-                scores = self._enhance_explanations(
+                scores, llm_response = self._enhance_explanations(
                     classifications,
                     findings,
                     scores,
@@ -146,6 +154,7 @@ class ComplianceRiskScoringAgent:
                 "findings": len(findings),
                 "overall_score": scores.overall_score,
                 "llm_error": llm_error,
+                "llm_response": llm_response,
             },
             conversation=llm_conversation(
                 prompt_title="Risk scoring explanation prompt",
@@ -201,6 +210,49 @@ class ComplianceRiskScoringAgent:
                 scores[principle] = max(0, 100 - round(sum(principle_impacts) / len(principle_impacts)))
         return scores
 
+    def _score_explanations(
+        self,
+        findings: list[ComplianceFinding],
+        column_average: float,
+        principle_average: float,
+        principle_scores: dict[str, int],
+        overall_score: int,
+        column_count: int,
+    ) -> dict[str, str]:
+        impacts: dict[str, list[int]] = defaultdict(list)
+        for finding in findings:
+            impacts[finding.principle].append(finding.score_impact)
+        explanations = {
+            "overall": (
+                f"Overall = round(({column_average:.1f} column average + "
+                f"{principle_average:.1f} principle average) / 2) = {overall_score}/100."
+            ),
+            "column_score_method": (
+                f"{column_count} column scores start at 100. Each personal-data column subtracts "
+                "the active PDPL risk-rule impact for the selected processing purpose; non-personal "
+                "columns are scored at 95 because they still require business confirmation."
+            ),
+            "principle_score_method": (
+                "Each principle score is 100 minus the average score impact of findings mapped to "
+                "that principle. Principles without direct schema evidence use a conservative "
+                "evidence-gap score where configured."
+            ),
+        }
+        for principle, score in principle_scores.items():
+            principle_impacts = impacts.get(principle, [])
+            if principle_impacts:
+                average_impact = sum(principle_impacts) / len(principle_impacts)
+                explanations[principle] = (
+                    f"{principle}: {len(principle_impacts)} findings, average impact "
+                    f"{average_impact:.1f}; score = 100 - round({average_impact:.1f}) = {score}/100."
+                )
+            else:
+                explanations[principle] = (
+                    f"{principle}: no direct schema/sample finding was available, so the score is "
+                    f"{score}/100 to reflect remaining evidence gaps."
+                )
+        return explanations
+
     def _recommendation(self, category: str, purpose: str) -> str:
         if purpose == "development_testing":
             return f"Mask or replace {category} before use in development/testing."
@@ -214,7 +266,7 @@ class ComplianceRiskScoringAgent:
         policy: PolicyRulePack,
         purpose: str,
         prompt_text: str | None = None,
-    ) -> RiskScores:
+    ) -> tuple[RiskScores, dict]:
         response = self.llm_client.request_json(
             name="risk_explanations",
             system=(
@@ -245,4 +297,4 @@ class ComplianceRiskScoringAgent:
         )
         explanations = dict(scores.explanations)
         explanations.update(response.get("explanations", {}))
-        return scores.model_copy(update={"explanations": explanations})
+        return scores.model_copy(update={"explanations": explanations}), response

@@ -73,7 +73,7 @@ class LLMConfig:
             endpoint=os.getenv("OPENROUTER_URL")
             if provider == "openrouter"
             else os.getenv("OPENAI_RESPONSES_URL", "https://api.openai.com/v1/responses"),
-            timeout_seconds=int(os.getenv("PDDB_LLM_TIMEOUT_SECONDS", "120")),
+            timeout_seconds=int(os.getenv("PDDB_LLM_TIMEOUT_SECONDS", "180")),
         )
 
 
@@ -97,7 +97,7 @@ class LLMClient:
             "api_key_present": bool(self.config.api_key),
             "available": self.available,
             "timeout_seconds": self.config.timeout_seconds,
-            "policy_timeout_seconds": int(os.getenv("PDDB_POLICY_LLM_TIMEOUT_SECONDS", "180")),
+            "policy_timeout_seconds": int(os.getenv("PDDB_POLICY_LLM_TIMEOUT_SECONDS", "75")),
             "privacy_note": (
                 "When enabled, selected schema metadata, deterministic signals, and limited sample values "
                 "may be sent to the configured LLM provider for interpretive reasoning."
