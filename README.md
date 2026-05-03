@@ -8,6 +8,15 @@ The initial implementation follows the PRD/SRS split:
 - Deterministic services execute database profiling, regex/keyword signals, validation, masking transforms, and report rendering.
 - Schemas validate structured outputs.
 
+## Northwind Database Setup
+
+The live PostgreSQL Northwind database is not stored in this repo. A new
+machine must create/load its own `northwind` database, or run scans in demo
+mode.
+
+Follow [`docs/NORTHWIND_DB_SETUP.md`](docs/NORTHWIND_DB_SETUP.md) before
+running a real database scan.
+
 ## Run
 
 Fast path:
